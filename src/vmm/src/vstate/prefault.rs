@@ -113,26 +113,41 @@ fn host_range(memory: &GuestMemoryMmap, range: PrefaultRange) -> Option<HostRang
     })
 }
 
+/// How much one `madvise` populates at most. Populating holds the process's `mmap_lock` for the
+/// whole call, and every `mmap` and `munmap` of the VMM thread waits for it meanwhile: 24 MiB in
+/// one call held up the VMM thread's next allocation for 6 ms, about as long as the call. In
+/// pieces the VMM thread waits for one piece at most (about 0.6 ms with 4 KiB pages). The pieces
+/// end at multiples of their size in this process's memory, so that none splits a block a
+/// transparent huge page could back.
+const POPULATE_PIECE: usize = 2 << 20;
+
 /// Populates `ranges` for writing. A failure is reported and ends the populating: the guest
 /// faults on what is left, as without prefaulting.
 fn populate(memory: GuestMemoryMmap, ranges: Vec<HostRange>) {
     let start = Instant::now();
     for range in &ranges {
-        // SAFETY: the range lies within guest RAM (`host_range`), which `memory` keeps mapped.
-        // Populating allocates the pages that are not present, and changes no contents.
-        let ret = unsafe {
-            libc::madvise(
-                range.addr as *mut libc::c_void,
-                range.len,
-                libc::MADV_POPULATE_WRITE,
-            )
-        };
-        if ret != 0 {
-            warn!(
-                "Cannot populate guest RAM, the guest faults on it instead: {}",
-                std::io::Error::last_os_error()
-            );
-            return;
+        let end = range.addr + range.len;
+        let mut addr = range.addr;
+        while addr < end {
+            let piece_end = end.min((addr / POPULATE_PIECE + 1) * POPULATE_PIECE);
+            // SAFETY: the piece lies within the range, and so within guest RAM (`host_range`),
+            // which `memory` keeps mapped. Populating allocates the pages that are not present,
+            // and changes no contents.
+            let ret = unsafe {
+                libc::madvise(
+                    addr as *mut libc::c_void,
+                    piece_end - addr,
+                    libc::MADV_POPULATE_WRITE,
+                )
+            };
+            if ret != 0 {
+                warn!(
+                    "Cannot populate guest RAM, the guest faults on it instead: {}",
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
+            addr = piece_end;
         }
     }
     info!(
