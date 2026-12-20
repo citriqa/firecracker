@@ -192,6 +192,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         huge_pages,
         pcie_hotplug_ports,
         mem_backend,
+        prefault,
         #[cfg(feature = "gdb")]
         gdb_socket_path,
     } = machine_config;
@@ -208,6 +209,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         (*huge_pages != HugePageConfig::None, "huge_pages"),
         (*pcie_hotplug_ports != 0, "pcie_hotplug_ports"),
         (mem_backend.is_some(), "mem_backend"),
+        (!prefault.is_empty(), "prefault"),
     ] {
         if present {
             return Err(EnclaveBuilderError::UnsupportedFeature(name));

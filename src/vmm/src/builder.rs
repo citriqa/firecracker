@@ -60,6 +60,7 @@ use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::snapshot::MemBackendType;
 use crate::vstate::kvm::{Kvm, KvmError};
 use crate::vstate::memory::GuestRegionMmap;
+use crate::vstate::prefault::Prefault;
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
@@ -92,6 +93,8 @@ pub enum StartMicrovmError {
     CreateNetDevice(crate::devices::virtio::net::NetError),
     /// Cannot create pmem device: {0}
     CreatePmemDevice(#[from] crate::devices::virtio::pmem::device::PmemError),
+    /// Cannot populate guest RAM: {0}
+    Prefault(#[from] crate::vstate::prefault::PrefaultError),
     /// Error creating legacy device: {0}
     #[cfg(target_arch = "x86_64")]
     CreateLegacyDevice(device_manager::legacy::LegacyDeviceError),
@@ -220,6 +223,8 @@ pub fn build_microvm_for_boot(
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm)?;
     vm.register_dram_memory_regions(guest_memory)?;
+    // Populates while the rest is set up; joined before the vCPUs start.
+    let prefault = Prefault::start(vm.guest_memory(), &vm_resources.machine_config.prefault)?;
 
     // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
     // before they clone the GuestMemoryMmap object
@@ -408,6 +413,9 @@ pub fn build_microvm_for_boot(
     vcpus
         .iter_mut()
         .for_each(|vcpu| vcpu.attach_debug_info(gdb_tx.clone()));
+
+    // The guest's RAM is populated before it runs, so that the two never compete.
+    prefault.join();
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
     kvm_vm

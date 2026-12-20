@@ -443,6 +443,9 @@ pub fn restore_from_snapshot(
             huge_pages: Some(params.huge_pages.resolve(microvm_state.vm_info.huge_pages)),
             pcie_hotplug_ports: Some(microvm_state.vm_info.pcie_hotplug_ports),
             mem_backend: Some(None),
+            // A restored microVM's RAM comes from the snapshot: nothing is populated before it
+            // runs, and the configuration says so.
+            prefault: Some(Vec::new()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         })

@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::arch::MAX_GUEST_MEM_SIZE;
+use crate::arch::{MAX_GUEST_MEM_SIZE, host_page_size};
 use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
 use crate::pci::bus::MAX_PCI_BUSES;
 use crate::utils::checked_mib_to_bytes;
@@ -42,6 +42,8 @@ pub enum MachineConfigError {
     PcieHotplugPortsRequirePci,
     /// Only the `SharedMemfd` backend type is valid for `mem_backend` in the machine configuration.
     InvalidMemBackend,
+    /// The prefault range {0:?} is empty, overflows, or is not made of whole host pages.
+    InvalidPrefaultRange(PrefaultRange),
 }
 
 /// Describes the possible (huge)page configurations for a microVM's memory.
@@ -152,10 +154,47 @@ pub struct MachineConfig {
     /// `PUT /snapshot/load`, of any type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_backend: Option<MemBackendConfig>,
+    /// Ranges of guest RAM to populate before the microVM boots, in this order, while
+    /// Firecracker sets it up: the guest's first accesses to them then do not fault into the
+    /// host. Memory populated stays allocated until the guest frees it (and reports it, with a
+    /// balloon device). Ignored when restoring a snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefault: Vec<PrefaultRange>,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdb_socket_path: Option<String>,
+}
+
+/// A range of guest-physical memory, in KiB: both multiples of the host page size. With huge
+/// pages, a range that covers part of one populates all of it, as the guest's access would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrefaultRange {
+    /// Guest-physical address of the range's start, in KiB.
+    pub start_kib: u64,
+    /// Size of the range in KiB.
+    pub size_kib: u64,
+}
+
+impl PrefaultRange {
+    /// The range's start and end in bytes, if it is a non-empty range of whole host pages that
+    /// does not overflow.
+    pub fn bytes(&self) -> Option<(u64, u64)> {
+        let page_kib = host_page_size() as u64 / 1024;
+        if self.size_kib == 0
+            || !self.start_kib.is_multiple_of(page_kib)
+            || !self.size_kib.is_multiple_of(page_kib)
+        {
+            return None;
+        }
+        let start = self.start_kib.checked_mul(1024)?;
+        let end = self
+            .start_kib
+            .checked_add(self.size_kib)?
+            .checked_mul(1024)?;
+        Some((start, end))
+    }
 }
 
 fn is_none_or_custom_template(template: &Option<CpuTemplateType>) -> bool {
@@ -196,6 +235,7 @@ impl Default for MachineConfig {
             huge_pages: HugePageConfig::None,
             pcie_hotplug_ports: 0,
             mem_backend: None,
+            prefault: Vec::new(),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         }
@@ -237,6 +277,9 @@ pub struct MachineConfigUpdate {
     /// `"mem_backend": null`.
     #[serde(default, deserialize_with = "deserialize_some")]
     pub mem_backend: Option<Option<MemBackendConfig>>,
+    /// Ranges of guest RAM to populate before the microVM boots; `Some(vec![])` removes them.
+    #[serde(default)]
+    pub prefault: Option<Vec<PrefaultRange>>,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default)]
@@ -273,6 +316,7 @@ impl From<MachineConfig> for MachineConfigUpdate {
             huge_pages: Some(cfg.huge_pages),
             pcie_hotplug_ports: Some(cfg.pcie_hotplug_ports),
             mem_backend: Some(cfg.mem_backend),
+            prefault: Some(cfg.prefault),
             #[cfg(feature = "gdb")]
             gdb_socket_path: cfg.gdb_socket_path,
         }
@@ -351,6 +395,15 @@ impl MachineConfig {
             return Err(MachineConfigError::InvalidMemBackend);
         }
 
+        let prefault = update
+            .prefault
+            .clone()
+            .unwrap_or_else(|| self.prefault.clone());
+        // Whether a range lies in guest RAM depends on the memory layout, checked at boot.
+        if let Some(range) = prefault.iter().find(|r| r.bytes().is_none()) {
+            return Err(MachineConfigError::InvalidPrefaultRange(*range));
+        }
+
         Ok(MachineConfig {
             vcpu_count,
             mem_size_mib,
@@ -360,6 +413,7 @@ impl MachineConfig {
             huge_pages: page_config,
             pcie_hotplug_ports,
             mem_backend,
+            prefault,
             #[cfg(feature = "gdb")]
             gdb_socket_path: update.gdb_socket_path.clone(),
         })
@@ -389,9 +443,10 @@ mod tests {
     use std::num::NonZeroU16;
     use std::path::PathBuf;
 
+    use crate::arch::host_page_size;
     use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
     use crate::vmm_config::machine_config::{
-        MachineConfig, MachineConfigError, MachineConfigUpdate,
+        MachineConfig, MachineConfigError, MachineConfigUpdate, PrefaultRange,
     };
     use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
 
@@ -475,6 +530,60 @@ mod tests {
                 4
             ))
         );
+    }
+
+    #[test]
+    fn test_prefault() {
+        let range = |start_kib, size_kib| PrefaultRange {
+            start_kib,
+            size_kib,
+        };
+        let ranges = vec![range(0, 16 << 10), range(250 << 10, 12)];
+        let base = MachineConfig::default();
+        let with_ranges = base
+            .update(&MachineConfigUpdate {
+                prefault: Some(ranges.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(with_ranges.prefault, ranges);
+
+        // Kept by an update without the field, removed by an empty list.
+        let kept = with_ranges
+            .update(&MachineConfigUpdate {
+                vcpu_count: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(kept.prefault, ranges);
+        let removed = with_ranges
+            .update(&MachineConfigUpdate {
+                prefault: Some(Vec::new()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(removed.prefault.is_empty());
+
+        let page_kib = host_page_size() as u64 / 1024;
+        for bad in [
+            // Empty.
+            range(0, 0),
+            // Not whole pages.
+            range(page_kib / 2, page_kib),
+            range(0, page_kib + page_kib / 2),
+            // Overflowing.
+            range(u64::MAX / page_kib * page_kib, page_kib),
+            range((u64::MAX >> 10) / page_kib * page_kib, page_kib),
+        ] {
+            assert_eq!(
+                base.update(&MachineConfigUpdate {
+                    prefault: Some(vec![range(0, page_kib), bad]),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+                MachineConfigError::InvalidPrefaultRange(bad)
+            );
+        }
     }
 
     #[test]

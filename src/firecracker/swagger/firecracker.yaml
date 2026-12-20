@@ -1906,6 +1906,37 @@ definitions:
           removes a previously set backend. On a microVM restored from a
           snapshot, a `GET` reports the backend given to `PUT /snapshot/load`,
           which can be of any type.
+      prefault:
+        type: array
+        items:
+          $ref: "#/definitions/PrefaultRange"
+        description: >-
+          Ranges of guest RAM to populate, in this order, while Firecracker
+          sets up the microVM to boot, so that the guest's first accesses to
+          them do not fault into the host. Populating ends before the vCPUs
+          start. Each range must lie within guest RAM. Populated memory stays
+          allocated until the guest frees it and reports it (free page
+          reporting of a balloon device). An empty list removes the ranges.
+          Not applied when restoring a snapshot.
+
+  PrefaultRange:
+    type: object
+    description: >-
+      A range of guest-physical memory, in KiB. Start and size must be
+      multiples of the host page size. With huge pages, a range covering part
+      of one populates all of it.
+    required:
+      - start_kib
+      - size_kib
+    properties:
+      start_kib:
+        type: integer
+        minimum: 0
+        description: Guest-physical address of the range's start, in KiB.
+      size_kib:
+        type: integer
+        minimum: 1
+        description: Size of the range, in KiB.
 
   MemoryBackend:
     type: object

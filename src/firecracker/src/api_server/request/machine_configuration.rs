@@ -74,7 +74,7 @@ pub(crate) fn parse_patch_machine_config(body: &Body) -> Result<ParsedRequest, R
 #[cfg(test)]
 mod tests {
     use vmm::cpu_config::templates::StaticCpuTemplate;
-    use vmm::vmm_config::machine_config::HugePageConfig;
+    use vmm::vmm_config::machine_config::{HugePageConfig, PrefaultRange};
 
     use super::*;
     use crate::api_server::parsed_request::tests::{depr_action_from_req, vmm_action_from_request};
@@ -126,6 +126,7 @@ mod tests {
                 huge_pages: Some(expected),
                 pcie_hotplug_ports: Some(0),
                 mem_backend: Some(None),
+                prefault: Some(Vec::new()),
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
             };
@@ -149,6 +150,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            prefault: Some(Vec::new()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -172,6 +174,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            prefault: Some(Vec::new()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -199,6 +202,7 @@ mod tests {
                 huge_pages: Some(HugePageConfig::None),
                 pcie_hotplug_ports: Some(0),
                 mem_backend: Some(None),
+                prefault: Some(Vec::new()),
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
             };
@@ -228,6 +232,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            prefault: Some(Vec::new()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -328,5 +333,45 @@ mod tests {
             .unwrap()
             .into_parts();
         assert!(parsing_info.take_deprecation_message().is_none());
+    }
+
+    #[test]
+    fn test_parse_prefault() {
+        let ranges = vec![
+            PrefaultRange {
+                start_kib: 0,
+                size_kib: 1272,
+            },
+            PrefaultRange {
+                start_kib: 256000,
+                size_kib: 560,
+            },
+        ];
+        let body = r#"{
+            "vcpu_count": 1,
+            "mem_size_mib": 256,
+            "prefault": [
+                { "start_kib": 0, "size_kib": 1272 },
+                { "start_kib": 256000, "size_kib": 560 }
+            ]
+        }"#;
+        match vmm_action_from_request(parse_put_machine_config(&Body::new(body)).unwrap()) {
+            VmmAction::UpdateMachineConfiguration(update) => {
+                assert_eq!(update.prefault, Some(ranges.clone()))
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let body = r#"{ "prefault": [{ "start_kib": 0, "size_kib": 1272 }, { "start_kib": 256000, "size_kib": 560 }] }"#;
+        match vmm_action_from_request(parse_patch_machine_config(&Body::new(body)).unwrap()) {
+            VmmAction::UpdateMachineConfiguration(update) => {
+                assert_eq!(update.prefault, Some(ranges))
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Unknown fields of a range are rejected.
+        let body = r#"{ "prefault": [{ "start_kib": 0, "size_kib": 16, "order": 1 }] }"#;
+        parse_patch_machine_config(&Body::new(body)).unwrap_err();
     }
 }

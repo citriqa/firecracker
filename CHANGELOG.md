@@ -17,6 +17,9 @@ and this project adheres to
 - The files of an ext2 `virtio-pmem` device are mapped lazily, by a thread of
   the new optional seccomp thread category `pmem_mapper`, if a userfaultfd can
   serve the region.
+- Added the `prefault` option of the machine configuration: ranges of guest RAM
+  that Firecracker populates while it sets up a microVM to boot. See
+  [Populating Guest Memory Before Boot](docs/prefault.md).
 
 ## [1.19.0]
 
