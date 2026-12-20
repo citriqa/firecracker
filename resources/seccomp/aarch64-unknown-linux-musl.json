@@ -2175,8 +2175,8 @@
                 ]
             },
             {
-                "syscall": "openat",
-                "comment": "Opens the files of the region"
+                "syscall": "openat2",
+                "comment": "Opens the files of the region below its root directory (ext2::Layout::open)"
             },
             {
                 "syscall": "close",

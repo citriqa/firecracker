@@ -15,6 +15,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,7 +132,7 @@ pub fn map_region(
 ) -> Result<(Ext2Region, Option<Ext2Mapper>), Ext2DirError> {
     let (region, layout, metadata) = prepare(root, config)?;
     check_mappings(&layout, region.len)?;
-    let mut files = OpenFiles::new(root.to_path_buf(), metadata);
+    let mut files = OpenFiles::new(root.to_path_buf(), metadata)?;
     if let Some(lazy) = lazy {
         match register_userfaultfd(&region) {
             Ok(uffd) => {
@@ -464,19 +465,30 @@ fn check_aligned(size: u32) -> Result<(), Ext2DirError> {
 /// The files a layout maps, opened as their mappings come: a file larger than 12 blocks has
 /// several mappings one after another, and is opened once for them.
 struct OpenFiles {
+    /// The directory the layout's paths are relative to, for messages.
     root: PathBuf,
+    /// That directory, which the files are opened from (`Layout::open`).
+    root_dir: File,
     metadata: Metadata,
     /// The file of the last mapping.
     last: Option<(PathBuf, File)>,
 }
 
 impl OpenFiles {
-    fn new(root: PathBuf, metadata: Metadata) -> Self {
-        Self {
+    /// The files below `root`, which is opened here.
+    fn new(root: PathBuf, metadata: Metadata) -> Result<Self, Ext2DirError> {
+        // Only to resolve paths from: no access to the directory's contents is needed.
+        let root_dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(&root)
+            .map_err(|e| Ext2DirError::Open(root.clone(), e))?;
+        Ok(Self {
             root,
+            root_dir,
             metadata,
             last: None,
-        }
+        })
     }
 
     /// The path and file of a mapping of `layout` from `source`.
@@ -496,8 +508,10 @@ impl OpenFiles {
             LayoutSource::File(p) => {
                 let path = self.root.join(layout.path(p));
                 if self.last.as_ref().is_none_or(|(last, _)| *last != path) {
-                    let file =
-                        File::open(&path).map_err(|e| Ext2DirError::Open(path.clone(), e))?;
+                    // Below the root, not through a symlink: the kernel checks the path.
+                    let file = layout
+                        .open(&self.root_dir, p)
+                        .map_err(|e| Ext2DirError::Open(path.clone(), e))?;
                     // Closes the previous file.
                     self.last = Some((path, file));
                 }
@@ -594,7 +608,7 @@ mod tests {
     fn map_eagerly(root: &Path, config: &PmemExt2Config) -> (Ext2Region, Layout) {
         let (region, layout, metadata) = prepare(root, config).unwrap();
         check_mappings(&layout, region.len).unwrap();
-        let mut files = OpenFiles::new(root.to_path_buf(), metadata);
+        let mut files = OpenFiles::new(root.to_path_buf(), metadata).unwrap();
         map_all(region.range(), &layout, &mut files).unwrap();
         (region, layout)
     }
@@ -778,5 +792,25 @@ mod tests {
             map_region(src.as_path(), &config, None).unwrap_err(),
             Ext2DirError::Open(path, _) if path.ends_with("a/small")
         ));
+    }
+
+    #[test]
+    fn test_symlink_after_layout() {
+        // A directory of the layout's paths replaced by a symlink to it: the paths would still
+        // name the same files, but no path is resolved through a symlink.
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        std::fs::rename(src.as_path().join("a"), src.as_path().join("a2")).unwrap();
+        symlink("a2", src.as_path().join("a")).unwrap();
+        let err = map_region(src.as_path(), &layout_config(&out), None).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Ext2DirError::Open(path, e)
+                    if path.starts_with(src.as_path().join("a"))
+                        && e.raw_os_error() == Some(libc::ELOOP)
+            ),
+            "{err}"
+        );
     }
 }

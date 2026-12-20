@@ -200,7 +200,9 @@ mapped once the microVM runs (it was removed after the layout was built),
 Firecracker panics: the guest's access to it could never complete.
 
 The files are opened one by one as they are mapped and closed right after, so a
-directory may hold more files than the open-file limit allows. Each mapping is
+directory may hold more files than the open-file limit allows. They are opened
+with `openat2` from `path_on_host`, so that no path of a layout leads out of the
+directory or through a symlink; a layout written by `mklayout` has no such path. Each mapping is
 one memory mapping of the Firecracker process: a directory with more files than
 `vm.max_map_count` allows (65530 by default) cannot be mapped.
 

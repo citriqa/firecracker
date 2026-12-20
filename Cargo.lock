@@ -611,7 +611,7 @@ dependencies = [
 [[package]]
 name = "ext2"
 version = "0.1.0"
-source = "git+https://github.com/citriqa/crosvm-ext2?rev=5211edb8b357974d4a7edcabf00334fad62b7f48#5211edb8b357974d4a7edcabf00334fad62b7f48"
+source = "git+https://github.com/citriqa/crosvm-ext2?rev=4d372e901fd67139584e649cde2e04011f6ed0e1#4d372e901fd67139584e649cde2e04011f6ed0e1"
 dependencies = [
  "anyhow",
  "enumn",
