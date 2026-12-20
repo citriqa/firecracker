@@ -36,6 +36,7 @@ use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::pmem::device::Pmem;
+use crate::devices::virtio::pmem::ext2_dir::{Ext2Mapper, Ext2MapperStart};
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 #[cfg(feature = "gdb")]
@@ -265,6 +266,7 @@ pub fn build_microvm_for_boot(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let mapper_starts = ext2_mapper_starts(&pmem_devices);
 
     // All memslots are registered by now, see `create_vcpus`.
     let mut vcpus = kvm_vm.create_vcpus(vcpu_count)?;
@@ -431,6 +433,7 @@ pub fn build_microvm_for_boot(
                 .clone(),
         )
         .map_err(VmmError::VcpuStart)?;
+    mapper_starts.iter().for_each(Ext2MapperStart::start);
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
 
     #[cfg(feature = "gdb")]
@@ -627,6 +630,7 @@ pub fn build_microvm_from_snapshot(
         kvm_vm.guest_memory(),
         seccomp_filters.get("pmem_mapper").cloned(),
     )?;
+    let mapper_starts = ext2_mapper_starts(&pmem_devices);
 
     // All memslots are registered by now, see `create_vcpus`.
     let mut vcpus = kvm_vm
@@ -721,6 +725,7 @@ pub fn build_microvm_from_snapshot(
             .ok_or(BuildMicrovmFromSnapshotError::MissingVcpuSeccompFilters)?
             .clone(),
     )?;
+    mapper_starts.iter().for_each(Ext2MapperStart::start);
 
     let vmm = Arc::new(Mutex::new(vmm));
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
@@ -921,6 +926,16 @@ fn attach_net_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Net>>> + Debug>(
         )?;
     }
     Ok(())
+}
+
+/// The start handles of the pmem devices' background mapping, to start once the vCPU threads run
+/// (see `Ext2MapperStart`).
+fn ext2_mapper_starts(devices: &[Pmem]) -> Vec<Ext2MapperStart> {
+    devices
+        .iter()
+        .filter_map(|pmem| pmem.mmap.ext2_mapper.as_ref())
+        .map(Ext2Mapper::start_handle)
+        .collect()
 }
 
 fn attach_pmem_devices(

@@ -23,6 +23,7 @@ use std::thread::JoinHandle;
 
 use ext2::{Layout, LayoutSource};
 use userfaultfd::{Event as UffdEvent, IoctlFlags, Uffd, UffdBuilder};
+use vmm_sys_util::eventfd::EventFd;
 
 use crate::arch::host_page_size;
 use crate::logger::{info, warn};
@@ -181,20 +182,43 @@ fn register_userfaultfd(region: &Ext2Region) -> Result<Uffd, userfaultfd::Error>
     Ok(uffd)
 }
 
-/// The thread that maps the files of a region registered with a userfaultfd, the metadata first
-/// (`LazyFiles::run`), and maps the file a fault is on before the next. A fault in free space
-/// gets the zero page. Once every file is mapped, the thread closes the userfaultfd, which
-/// releases what is left registered (the free space, which then faults as ordinary memory) and
-/// lets the faults that came meanwhile retry, and ends.
+/// The thread that maps the files of a region registered with a userfaultfd, and maps the file a
+/// fault is on before the next. Until it is started (`Ext2MapperStart`) it maps only what faults;
+/// then it maps every file in the background as well, the metadata first (`LazyFiles::run`). A
+/// fault in free space gets the zero page. Once every file is mapped, the thread closes the
+/// userfaultfd, which releases what is left registered (the free space, which then faults as
+/// ordinary memory) and lets the faults that came meanwhile retry, and ends.
 ///
 /// Dropping the handle stops the thread and waits for it: the region must stay mapped until then.
 #[derive(Debug)]
 pub struct Ext2Mapper {
     stop: Arc<AtomicBool>,
+    /// Starts the background mapping, and wakes the thread to stop.
+    start: Arc<EventFd>,
     thread: Option<JoinHandle<()>>,
 }
 
+/// Starts an `Ext2Mapper`'s background mapping. Every `mmap` of it takes the process's
+/// `mmap_lock`, which creating threads needs too (their stacks): started before the vCPU threads
+/// are, it delayed starting 16 of them by 2 ms. Start it once they run.
+#[derive(Debug)]
+pub struct Ext2MapperStart(Arc<EventFd>);
+
+impl Ext2MapperStart {
+    /// Starts the background mapping, if the mapper still runs.
+    pub fn start(&self) {
+        if let Err(err) = self.0.write(1) {
+            warn!("pmem: cannot start mapping in the background: {err}");
+        }
+    }
+}
+
 impl Ext2Mapper {
+    /// A handle that starts the background mapping (`Ext2MapperStart`).
+    pub fn start_handle(&self) -> Ext2MapperStart {
+        Ext2MapperStart(self.start.clone())
+    }
+
     fn spawn(
         uffd: Uffd,
         region: RegionRange,
@@ -203,7 +227,17 @@ impl Ext2Mapper {
         lazy: LazyMapping,
     ) -> Result<Self, Ext2DirError> {
         let stop = Arc::new(AtomicBool::new(false));
-        let mut work = LazyFiles::new(uffd, region, layout, files, lazy.id.clone(), stop.clone());
+        let start = EventFd::new(libc::EFD_NONBLOCK).map_err(Ext2DirError::Spawn)?;
+        let thread_start = start.try_clone().map_err(Ext2DirError::Spawn)?;
+        let mut work = LazyFiles::new(
+            uffd,
+            region,
+            layout,
+            files,
+            lazy.id.clone(),
+            stop.clone(),
+            thread_start,
+        );
         let thread = std::thread::Builder::new()
             .name(format!("fc_pmem_{}", lazy.id))
             .spawn(move || {
@@ -215,6 +249,7 @@ impl Ext2Mapper {
             .map_err(Ext2DirError::Spawn)?;
         Ok(Self {
             stop,
+            start: Arc::new(start),
             thread: Some(thread),
         })
     }
@@ -223,6 +258,10 @@ impl Ext2Mapper {
 impl Drop for Ext2Mapper {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Wakes the thread if it waits to be started.
+        if let Err(err) = self.start.write(1) {
+            warn!("pmem: cannot wake the mapping thread to stop it: {err}");
+        }
         if let Some(thread) = self.thread.take() {
             // A panic of the thread has been reported by the panic hook already.
             let _ = thread.join();
@@ -240,6 +279,8 @@ struct LazyFiles {
     mapped: Vec<bool>,
     id: String,
     stop: Arc<AtomicBool>,
+    /// Signalled to start the background mapping, or to stop (`Ext2Mapper`).
+    start: EventFd,
 }
 
 impl LazyFiles {
@@ -250,6 +291,7 @@ impl LazyFiles {
         files: OpenFiles,
         id: String,
         stop: Arc<AtomicBool>,
+        start: EventFd,
     ) -> Self {
         let mapped = vec![false; layout.mappings.len()];
         Self {
@@ -260,14 +302,19 @@ impl LazyFiles {
             mapped,
             id,
             stop,
+            start,
         }
     }
 
-    /// Maps every mapping, serving the faults that come meanwhile first. Returns when all are
-    /// mapped or the thread is to stop; dropping `self` then closes the userfaultfd.
+    /// Serves the faults until the background mapping is started, then maps every mapping,
+    /// serving the faults that come meanwhile first. Returns when all are mapped or the thread is
+    /// to stop; dropping `self` then closes the userfaultfd.
     fn run(&mut self) {
+        let mut faults = self.serve_until_started();
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
         let start = std::time::Instant::now();
-        let mut faults = 0;
         // The metadata first, which mounting and looking files up need before any file's data,
         // then the files, each in region order.
         let is_metadata = |m: &ext2::LayoutMapping| m.source == LayoutSource::Metadata;
@@ -284,11 +331,44 @@ impl LazyFiles {
             self.map(i, false);
         }
         info!(
-            "pmem {}: {} mappings done in {} us, {faults} faults served meanwhile",
+            "pmem {}: {} mappings done {} us after the start, {faults} faults served in all",
             self.id,
             self.layout.mappings.len(),
             start.elapsed().as_micros()
         );
+    }
+
+    /// Serves the faults as they come until the start event is signalled, and returns how many
+    /// there were.
+    fn serve_until_started(&mut self) -> usize {
+        let mut faults = 0;
+        loop {
+            faults += self.serve_faults();
+            match self.start.read() {
+                Ok(_) => return faults,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("pmem {}: cannot read the start event: {err}", self.id),
+            }
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.uffd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.start.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two valid pollfds; no timeout, as either descriptor wakes it.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    panic!("pmem {}: cannot wait for faults: {err}", self.id);
+                }
+            }
+        }
     }
 
     /// Serves the pending faults, and returns how many there were.
@@ -710,13 +790,45 @@ mod tests {
         // Needs a userfaultfd that sees kernel-mode faults: access to /dev/userfaultfd, or
         // CAP_SYS_PTRACE.
         assert!(mapper.is_some(), "no userfaultfd, mapped eagerly");
-        // Reading every page faults on whatever the thread has not mapped yet: files, metadata
-        // and free space alike.
+        // Not started, the thread maps only what faults: reading every page faults on files,
+        // metadata and free space alike.
         assert!(
             bytes(&region) == bytes(&eager),
             "lazily mapped region differs"
         );
+        // Dropping it wakes the thread waiting to be started, and stops it.
         drop(mapper);
+    }
+
+    #[test]
+    fn test_lazy_started() {
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        let config = layout_config(&out);
+        let (eager, _) = map_eagerly(src.as_path(), &config);
+
+        let (region, mapper) = map_region(
+            src.as_path(),
+            &config,
+            Some(LazyMapping {
+                id: "started".into(),
+                seccomp_filter: Arc::new(vec![]),
+            }),
+        )
+        .unwrap();
+        // As in `test_lazy`.
+        let mapper = mapper.expect("no userfaultfd, mapped eagerly");
+        mapper.start_handle().start();
+        // Started, the thread maps every file by itself, then ends.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !mapper.thread.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline, "not done after 10 s");
+            std::thread::yield_now();
+        }
+        assert!(
+            bytes(&region) == bytes(&eager),
+            "region mapped in the background differs"
+        );
     }
 
     /// A layout of `source_dir`, written by the ext2 crate into a new directory, and the region

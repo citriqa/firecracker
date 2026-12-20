@@ -190,8 +190,9 @@ of the [`ext2` crate](https://github.com/citriqa/crosvm-ext2):
 
 The files are mapped lazily: the region is registered with a userfaultfd when
 the device is created, and a thread of its own (seccomp category
-`pmem_mapper`) maps the files in the background while the microVM runs, and
-maps a file the guest accesses before it would be mapped at once. Once every
+`pmem_mapper`) maps a file the guest accesses at once and, from when the vCPU
+threads run, every file in the background, so that its mappings do not delay
+the microVM's setup. Once every
 file is mapped, the thread ends. The userfaultfd must see KVM's accesses to the
 region, which needs read and write access to `/dev/userfaultfd` (or, where that
 device does not exist, `CAP_SYS_PTRACE` or the `vm.unprivileged_userfaultfd`

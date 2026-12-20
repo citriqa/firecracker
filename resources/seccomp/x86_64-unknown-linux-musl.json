@@ -2379,6 +2379,10 @@
                 "comment": "Opens the files of the region below its root directory (ext2::Layout::open)"
             },
             {
+                "syscall": "poll",
+                "comment": "Waits for faults and the start of the background mapping (musl's poll)"
+            },
+            {
                 "syscall": "close",
                 "comment": "Closes each file once mapped, and the userfaultfd at the end"
             },
