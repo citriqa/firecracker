@@ -24,7 +24,10 @@ use linux_loader::loader::{Cmdline, KernelLoader};
 use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
 use zerocopy::IntoBytes;
 
-use crate::arch::{BootProtocol, EntryPoint, arch_memory_regions_with_gap, host_kernel_version};
+use crate::arch::{
+    BootProtocol, DeviceWindows64, EntryPoint, arch_memory_regions_with_gap,
+    check_guest_phys_limit, host_kernel_version,
+};
 use crate::cpu_config::aarch64::{CpuConfiguration, CpuConfigurationError};
 use crate::cpu_config::templates::CustomCpuTemplate;
 use crate::initrd::InitrdConfig;
@@ -60,8 +63,13 @@ pub enum ConfigurationError {
 pub const MAX_GUEST_MEM_SIZE: usize = layout::DRAM_MEM_MAX_SIZE;
 
 /// Returns a Vec of the valid memory addresses for aarch64.
-/// See [`layout`](layout) module for a drawing of the specific memory model for this platform.
-pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, MemoryError> {
+/// See [`layout`](layout) module for a drawing of the specific memory model for this platform;
+/// the 64-bit device windows are those of `windows`. Fails if the memory would extend past the
+/// windows' guest-physical address limit.
+pub fn arch_memory_regions(
+    size: usize,
+    windows: &DeviceWindows64,
+) -> Result<Vec<(GuestAddress, usize)>, MemoryError> {
     assert!(size > 0, "Attempt to allocate guest memory of length 0");
 
     if size > MAX_GUEST_MEM_SIZE {
@@ -74,14 +82,14 @@ pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, Me
         &mut regions,
         u64_to_usize(layout::DRAM_MEM_START),
         dram_size,
-        u64_to_usize(layout::MMIO64_MEM_START),
-        u64_to_usize(layout::MMIO64_MEM_SIZE),
+        u64_to_usize(windows.mmio64_start),
+        u64_to_usize(windows.mmio64_size),
     ) && let Some((start_past_pmem_gap, remaining_past_pmem_gap)) = arch_memory_regions_with_gap(
         &mut regions,
         start_past_64bit_gap,
         remaining_past_64bit_gap,
-        u64_to_usize(layout::FIRST_ADDR_PAST_64BITS_MMIO),
-        u64_to_usize(layout::PAST_64BITS_MMIO_SIZE),
+        u64_to_usize(windows.past_mmio64_start),
+        u64_to_usize(windows.past_mmio64_size),
     ) {
         regions.push((
             GuestAddress(start_past_pmem_gap as u64),
@@ -89,6 +97,7 @@ pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, Me
         ));
     }
 
+    check_guest_phys_limit(&regions, windows)?;
     Ok(regions)
 }
 
@@ -308,7 +317,7 @@ mod verification {
 
         kani::assume(len <= MAX_GUEST_MEM_SIZE);
 
-        let regions = arch_memory_regions(len).unwrap();
+        let regions = arch_memory_regions(len, &crate::arch::DeviceWindows64::DEFAULT).unwrap();
 
         for region in &regions {
             println!(
@@ -366,7 +375,8 @@ mod tests {
 
     #[test]
     fn test_regions_lt_1024gb() {
-        let regions = arch_memory_regions(1usize << 29).unwrap();
+        let regions =
+            arch_memory_regions(1usize << 29, &crate::arch::DeviceWindows64::DEFAULT).unwrap();
         assert_eq!(1, regions.len());
         assert_eq!(GuestAddress(DRAM_MEM_START), regions[0].0);
         assert_eq!(1usize << 29, regions[0].1);
@@ -374,7 +384,8 @@ mod tests {
 
     #[test]
     fn test_regions_gt_1024gb() {
-        let regions = arch_memory_regions(DRAM_MEM_MAX_SIZE).unwrap();
+        let regions =
+            arch_memory_regions(DRAM_MEM_MAX_SIZE, &crate::arch::DeviceWindows64::DEFAULT).unwrap();
         assert_eq!(2, regions.len());
         assert_eq!(GuestAddress(DRAM_MEM_START), regions[0].0);
         assert_eq!(MMIO64_MEM_START - DRAM_MEM_START, regions[0].1 as u64);
@@ -387,7 +398,10 @@ mod tests {
             regions[1].1 as u64
         );
         assert!(matches!(
-            arch_memory_regions(DRAM_MEM_MAX_SIZE + 1),
+            arch_memory_regions(
+                DRAM_MEM_MAX_SIZE + 1,
+                &crate::arch::DeviceWindows64::DEFAULT
+            ),
             Err(MemoryError::GuestMemoryTooLarge(..))
         ));
     }

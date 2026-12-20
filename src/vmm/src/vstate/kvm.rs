@@ -5,6 +5,7 @@ use kvm_bindings::KVM_API_VERSION;
 use kvm_ioctls::Kvm as KvmFd;
 use serde::{Deserialize, Serialize};
 
+use crate::arch::{DeviceWindows64, DeviceWindowsError};
 pub use crate::arch::{Kvm, KvmArchError};
 use crate::cpu_config::templates::KvmCapability;
 
@@ -77,6 +78,12 @@ impl Kvm {
         KvmState {
             kvm_cap_modifiers: self.kvm_cap_modifiers.clone(),
         }
+    }
+
+    /// The 64-bit device windows of a VM on this host: below the guest-physical address limit
+    /// KVM maps.
+    pub fn device_windows(&self) -> Result<DeviceWindows64, DeviceWindowsError> {
+        DeviceWindows64::for_guest_phys_bits(self.guest_phys_bits())
     }
 
     /// Returns the maximal number of memslots allowed in a [`Vm`]

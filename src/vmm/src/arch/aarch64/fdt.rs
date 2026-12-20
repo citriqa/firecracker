@@ -560,6 +560,8 @@ fn create_devices_node(
 
 fn create_pci_nodes(fdt: &mut FdtWriter, segment: &PciSegment) -> Result<(), FdtError> {
     let pci_node_name = format!("pci@{:x}", segment.mmio_config_address);
+    let mem64_start = segment.start_of_mem64_area;
+    let mem64_size = segment.end_of_mem64_area - segment.start_of_mem64_area + 1;
     // Each range here is a thruple of `(PCI address, CPU address, PCI size)`.
     //
     // The first cell encodes the address space: bits 25-24 hold the space code
@@ -577,17 +579,18 @@ fn create_pci_nodes(fdt: &mut FdtWriter, segment: &PciSegment) -> Result<(), Fdt
         (MEM_32BIT_DEVICES_START & 0xffff_ffff) as u32,
         (MEM_32BIT_DEVICES_SIZE >> 32) as u32, // Range size
         (MEM_32BIT_DEVICES_SIZE & 0xffff_ffff) as u32,
-        // 64 bit memory space, prefetchable
+        // 64 bit memory space, prefetchable: the segment's window, which follows the host's
+        // guest-physical address limit (`DeviceWindows64`)
         0b0100_0011_0000_0000_0000_0000_0000_0000u32,
         // PCI address
-        (MEM_64BIT_DEVICES_START >> 32) as u32, // PCI address
-        (MEM_64BIT_DEVICES_START & 0xffff_ffff) as u32,
+        (mem64_start >> 32) as u32, // PCI address
+        (mem64_start & 0xffff_ffff) as u32,
         // CPU address
-        (MEM_64BIT_DEVICES_START >> 32) as u32, // CPU address
-        (MEM_64BIT_DEVICES_START & 0xffff_ffff) as u32,
+        (mem64_start >> 32) as u32, // CPU address
+        (mem64_start & 0xffff_ffff) as u32,
         // Range size
-        (MEM_64BIT_DEVICES_SIZE >> 32) as u32, // Range size
-        (MEM_64BIT_DEVICES_SIZE & 0xffff_ffff) as u32,
+        (mem64_size >> 32) as u32, // Range size
+        (mem64_size & 0xffff_ffff) as u32,
     ];
 
     // See kernel document Documentation/devicetree/bindings/pci/pci-msi.txt

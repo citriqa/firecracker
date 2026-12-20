@@ -130,6 +130,8 @@ pub enum VmError {
     ResourceAllocator(#[from] vm_allocator::Error),
     /// MemoryError error: {0}
     MemoryError(#[from] MemoryError),
+    /// {0}
+    DeviceWindows(#[from] crate::arch::DeviceWindowsError),
 }
 
 /// VM abstraction: either a KVM-based VM or a Nitro Enclave.
@@ -216,7 +218,7 @@ impl KvmVm {
             guest_memory: GuestMemoryMmap::default(),
             next_kvm_slot: AtomicU32::new(0),
             interrupts: Mutex::new(HashMap::with_capacity(GSI_MSI_END as usize + 1)),
-            resource_allocator: Mutex::new(ResourceAllocator::new()),
+            resource_allocator: Mutex::new(ResourceAllocator::with_windows(&kvm.device_windows()?)),
             mmio_bus: Arc::new(Bus::new()),
             kvm,
             uffd: None,
@@ -924,6 +926,16 @@ pub(crate) mod tests {
         KvmVm::new(kvm).expect("Cannot create new vm")
     }
 
+    /// This host's 64-bit device windows (`DeviceWindows64`): the window past the 64-bit MMIO
+    /// window, where virtio-mem and virtio-pmem regions go, starts at 512 GiB only where KVM can
+    /// map guest-physical addresses of 40 bits or more.
+    pub(crate) fn host_device_windows() -> crate::arch::DeviceWindows64 {
+        Kvm::new(vec![])
+            .expect("Cannot create Kvm")
+            .device_windows()
+            .expect("No 64-bit device windows on this host")
+    }
+
     /// What a `TestMemoryFile` does besides writing to its file.
     enum TestMemoryFileState<'a> {
         /// Fails the named step: "write", "flush" or "sync".
@@ -1141,7 +1153,9 @@ pub(crate) mod tests {
         // memfd-backed: what a VM configured with a vhost-user block before boot
         // gets.
         let mut vm = setup_vm();
-        let regions = arch::arch_memory_regions(mib_to_bytes(128)).unwrap();
+        let regions =
+            arch::arch_memory_regions(mib_to_bytes(128), &crate::arch::DeviceWindows64::DEFAULT)
+                .unwrap();
         let total: u64 = regions.iter().map(|&(_, size)| size as u64).sum();
         let gm = crate::vstate::memory::MemfdBacking::new(total, HugePageConfig::None)
             .unwrap()
@@ -1165,7 +1179,9 @@ pub(crate) mod tests {
         // rejected.
         let mut vm = setup_vm();
         let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
-        let regions = arch::arch_memory_regions(mib_to_bytes(128)).unwrap();
+        let regions =
+            arch::arch_memory_regions(mib_to_bytes(128), &crate::arch::DeviceWindows64::DEFAULT)
+                .unwrap();
         let total: u64 = regions.iter().map(|&(_, size)| size as u64).sum();
         file.set_len(total).unwrap();
         let gm = crate::vstate::memory::snapshot_file(file, &regions, false, HugePageConfig::None)

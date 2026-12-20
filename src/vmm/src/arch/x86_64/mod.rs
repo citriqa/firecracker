@@ -36,7 +36,10 @@ use std::fs::File;
 
 use super::EntryPoint;
 use crate::acpi::create_acpi_tables;
-use crate::arch::{BootProtocol, SYSTEM_MEM_SIZE, SYSTEM_MEM_START, arch_memory_regions_with_gap};
+use crate::arch::{
+    BootProtocol, DeviceWindows64, SYSTEM_MEM_SIZE, SYSTEM_MEM_START, arch_memory_regions_with_gap,
+    check_guest_phys_limit,
+};
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
 use crate::cpu_config::x86_64::{apply_template_to_cpuid, apply_template_to_msrs, cpuid::Cpuid};
 use crate::device_manager::DeviceManager;
@@ -51,8 +54,8 @@ use crate::vstate::vm::KvmVm;
 use crate::{Vcpu, align_down};
 use kvm::Kvm;
 use layout::{
-    CMDLINE_START, FIRST_ADDR_PAST_64BITS_MMIO, MMIO32_MEM_SIZE, MMIO32_MEM_START, MMIO64_MEM_SIZE,
-    MMIO64_MEM_START, PAST_64BITS_MMIO_SIZE, PCI_MMCONFIG_SIZE, PCI_MMCONFIG_START,
+    CMDLINE_START, MMIO32_MEM_SIZE, MMIO32_MEM_START, MMIO64_MEM_SIZE, PAST_64BITS_MMIO_SIZE,
+    PCI_MMCONFIG_SIZE, PCI_MMCONFIG_START,
 };
 use linux_loader::configurator::linux::LinuxBootConfigurator;
 use linux_loader::configurator::pvh::PvhBootConfigurator;
@@ -117,9 +120,13 @@ pub const MAX_GUEST_MEM_SIZE: usize = usize::MAX
 /// Returns a Vec of the valid memory addresses.
 /// These should be used to configure the GuestMemoryMmap structure for the platform.
 /// For x86_64 all addresses are valid from the start of the kernel except an 1GB
-/// carve out at the end of 32bit address space, a second 256GB one at the 256GB limit
-/// and a third 512GB one at the 512GB limit for pmem and virtio-mem.
-pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, MemoryError> {
+/// carve out at the end of 32bit address space and the 64-bit device windows (`windows`; by
+/// default a 256GB one at the 256GB limit and a 512GB one at the 512GB limit for pmem and
+/// virtio-mem). Fails if the memory would extend past the windows' guest-physical address limit.
+pub fn arch_memory_regions(
+    size: usize,
+    windows: &DeviceWindows64,
+) -> Result<Vec<(GuestAddress, usize)>, MemoryError> {
     // If we get here with size == 0 something has seriously gone wrong. Firecracker should never
     // try to allocate guest memory of size 0
     assert!(size > 0, "Attempt to allocate guest memory of length 0");
@@ -142,15 +149,15 @@ pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, Me
             &mut regions,
             start_past_32bit_gap,
             remaining_past_32bit_gap,
-            u64_to_usize(MMIO64_MEM_START),
-            u64_to_usize(MMIO64_MEM_SIZE),
+            u64_to_usize(windows.mmio64_start),
+            u64_to_usize(windows.mmio64_size),
         )
         && let Some((start_past_pmem_gap, remaining_past_pmem_gap)) = arch_memory_regions_with_gap(
             &mut regions,
             start_past_64bit_gap,
             remaining_past_64bit_gap,
-            u64_to_usize(FIRST_ADDR_PAST_64BITS_MMIO),
-            u64_to_usize(PAST_64BITS_MMIO_SIZE),
+            u64_to_usize(windows.past_mmio64_start),
+            u64_to_usize(windows.past_mmio64_size),
         )
     {
         regions.push((
@@ -159,6 +166,7 @@ pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, Me
         ));
     }
 
+    check_guest_phys_limit(&regions, windows)?;
     Ok(regions)
 }
 
@@ -582,7 +590,8 @@ mod verification {
         kani::assume(len > 0);
         kani::assume(len as usize <= MAX_GUEST_MEM_SIZE);
 
-        let regions = arch_memory_regions(len as usize).unwrap();
+        let regions =
+            arch_memory_regions(len as usize, &crate::arch::DeviceWindows64::DEFAULT).unwrap();
 
         // There are two MMIO gaps, so we can get either 1, 2 or 3 regions
         assert!(regions.len() <= 3);
@@ -635,14 +644,17 @@ mod tests {
     use linux_loader::loader::bootparam::boot_e820_entry;
 
     use super::*;
-    use crate::arch::x86_64::layout::FIRST_ADDR_PAST_32BITS;
+    use crate::arch::x86_64::layout::{
+        FIRST_ADDR_PAST_32BITS, FIRST_ADDR_PAST_64BITS_MMIO, MMIO64_MEM_START,
+    };
     use crate::test_utils::{arch_mem, single_region_mem};
     use crate::utils::mib_to_bytes;
     use crate::vstate::resources::ResourceAllocator;
 
     #[test]
     fn regions_lt_4gb() {
-        let regions = arch_memory_regions(1usize << 29).unwrap();
+        let regions =
+            arch_memory_regions(1usize << 29, &crate::arch::DeviceWindows64::DEFAULT).unwrap();
         assert_eq!(1, regions.len());
         assert_eq!(GuestAddress(0), regions[0].0);
         assert_eq!(1usize << 29, regions[0].1);
@@ -651,7 +663,10 @@ mod tests {
     #[test]
     fn regions_gt_max() {
         assert!(matches!(
-            arch_memory_regions(MAX_GUEST_MEM_SIZE + 1),
+            arch_memory_regions(
+                MAX_GUEST_MEM_SIZE + 1,
+                &crate::arch::DeviceWindows64::DEFAULT
+            ),
             Err(MemoryError::GuestMemoryTooLarge(..))
         ));
     }
@@ -660,7 +675,8 @@ mod tests {
     fn regions_gt_4gb() {
         const MEMORY_SIZE: usize = (1 << 32) + 0x8000;
 
-        let regions = arch_memory_regions(MEMORY_SIZE).unwrap();
+        let regions =
+            arch_memory_regions(MEMORY_SIZE, &crate::arch::DeviceWindows64::DEFAULT).unwrap();
         assert_eq!(2, regions.len());
         assert_eq!(GuestAddress(0), regions[0].0);
         assert_eq!(GuestAddress(1u64 << 32), regions[1].0);
@@ -678,7 +694,9 @@ mod tests {
     fn regions_gt_256gb() {
         // DRAM that fits below the 64-bit MMIO gap (255 GiB).
         let below_gap = u64_to_usize(MMIO64_MEM_START - MMIO32_MEM_SIZE);
-        let regions = arch_memory_regions(below_gap + 0x8000).unwrap();
+        let regions =
+            arch_memory_regions(below_gap + 0x8000, &crate::arch::DeviceWindows64::DEFAULT)
+                .unwrap();
         assert_eq!(3, regions.len());
         assert_eq!(
             regions[0],

@@ -7,6 +7,7 @@ use vm_allocator::AddressAllocator;
 pub use vm_allocator::AllocPolicy;
 
 use crate::arch;
+use crate::arch::DeviceWindows64;
 use crate::snapshot::Persist;
 
 /// Helper function to allocate many ids from an id allocator
@@ -62,8 +63,15 @@ impl Default for ResourceAllocator {
 }
 
 impl ResourceAllocator {
-    /// Create a new resource allocator for Firecracker devices
+    /// Create a new resource allocator for Firecracker devices, with the 64-bit device windows at
+    /// their default places
     pub fn new() -> Self {
+        Self::with_windows(&DeviceWindows64::DEFAULT)
+    }
+
+    /// Create a new resource allocator for Firecracker devices, with the 64-bit device windows
+    /// `windows` (fitted to the host's guest-physical address limit)
+    pub fn with_windows(windows: &DeviceWindows64) -> Self {
         // It is fine for us to unwrap the following since we know we are passing valid ranges for
         // all allocators
         Self {
@@ -75,14 +83,11 @@ impl ResourceAllocator {
                 arch::MEM_32BIT_DEVICES_SIZE,
             )
             .unwrap(),
-            mmio64_memory: AddressAllocator::new(
-                arch::MEM_64BIT_DEVICES_START,
-                arch::MEM_64BIT_DEVICES_SIZE,
-            )
-            .unwrap(),
+            mmio64_memory: AddressAllocator::new(windows.mmio64_start, windows.mmio64_size)
+                .unwrap(),
             past_mmio64_memory: AddressAllocator::new(
-                arch::FIRST_ADDR_PAST_64BITS_MMIO,
-                arch::PAST_64BITS_MMIO_SIZE,
+                windows.past_mmio64_start,
+                windows.past_mmio64_size,
             )
             .unwrap(),
             system_memory: AddressAllocator::new(arch::SYSTEM_MEM_START, arch::SYSTEM_MEM_SIZE)

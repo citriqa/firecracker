@@ -790,7 +790,7 @@ pub(crate) mod test_utils {
     use crate::utils::mib_to_bytes;
     use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::memory::{self, GuestMemoryRegionState};
-    use crate::vstate::vm::tests::setup_vm_with_memory;
+    use crate::vstate::vm::tests::{host_device_windows, setup_vm_with_memory};
 
     impl VirtioTestDevice for VirtioMem {
         fn set_queues(&mut self, queues: Vec<Queue>) {
@@ -804,7 +804,7 @@ pub(crate) mod test_utils {
 
     pub(crate) fn default_virtio_mem() -> VirtioMem {
         let mut vm = setup_vm_with_memory(0x1000);
-        let addr = GuestAddress(512 << 30);
+        let addr = GuestAddress(host_device_windows().past_mmio64_start);
         vm.register_hotpluggable_memory_region(
             memory::anonymous(&[(addr, mib_to_bytes(1024))], false, HugePageConfig::None)
                 .unwrap()
@@ -819,7 +819,7 @@ pub(crate) mod test_utils {
 
     pub(crate) fn default_hotpluggable_region() -> GuestMemoryRegionState {
         GuestMemoryRegionState {
-            base_address: 512 << 30,
+            base_address: host_device_windows().past_mmio64_start,
             size: mib_to_bytes(1024),
             region_type: GuestRegionType::Hotpluggable,
             plugged: vec![false; 8],
@@ -836,7 +836,7 @@ mod tests {
     use crate::devices::virtio::queue::VIRTQ_DESC_F_WRITE;
     use crate::devices::virtio::test_utils::test::VirtioTestHelper;
     use crate::utils::mib_to_bytes;
-    use crate::vstate::vm::tests::setup_vm_with_memory;
+    use crate::vstate::vm::tests::{host_device_windows, setup_vm_with_memory};
 
     #[test]
     fn test_queue_accessors() {
@@ -872,7 +872,7 @@ mod tests {
         let queues = (0..MEM_NUM_QUEUES)
             .map(|_| Queue::new(FIRECRACKER_MAX_QUEUE_SIZE))
             .collect();
-        let addr = 512 << 30;
+        let addr = host_device_windows().past_mmio64_start;
         let region_size_mib: u32 = 2048;
         let block_size_mib: u32 = 2;
         let slot_size_mib: u32 = 128;
@@ -918,7 +918,7 @@ mod tests {
         );
         assert_eq!(
             u64::from_le_bytes(config[16..24].try_into().unwrap()),
-            512 << 30
+            host_device_windows().past_mmio64_start
         );
         assert_eq!(
             u64::from_le_bytes(config[24..32].try_into().unwrap()),

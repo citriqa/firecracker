@@ -63,6 +63,24 @@ impl Kvm {
         })
     }
 
+    /// The width of the guest-physical addresses KVM can map, from its supported CPUID leaf
+    /// 0x80000008: GuestPhysAddrSize (bits 23:16) where KVM reports it, which it caps at 48 with
+    /// 4-level TDP, else PhysAddrSize (bits 7:0). With TDP, KVM refuses memory slots above the
+    /// host's raw MAXPHYADDR, which is what it reports there; without TDP it reports the adjusted,
+    /// smaller one, which is safe as well.
+    pub fn guest_phys_bits(&self) -> Option<u8> {
+        let entry = self
+            .supported_cpuid
+            .as_slice()
+            .iter()
+            .find(|e| e.function == 0x8000_0008 && e.index == 0)?;
+        let [phys_bits, _, guest_phys_bits, _] = entry.eax.to_le_bytes();
+        match (guest_phys_bits, phys_bits) {
+            (0, 0) => None,
+            (0, bits) | (bits, _) => Some(bits),
+        }
+    }
+
     /// Msrs needed to be saved on snapshot creation.
     pub fn msrs_to_save(&self) -> Result<MsrList, crate::arch::x86_64::msr::MsrError> {
         crate::arch::x86_64::msr::get_msrs_to_save(&self.fd)

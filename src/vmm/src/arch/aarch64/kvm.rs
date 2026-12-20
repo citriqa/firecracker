@@ -48,6 +48,13 @@ impl Kvm {
         })
     }
 
+    /// The width of the guest-physical addresses KVM can map. Not determined on aarch64 yet (KVM
+    /// reports it as `KVM_CAP_ARM_VM_IPA_SIZE`, and a VM must be created with a matching IPA size
+    /// to use more than 40 bits), so the 64-bit device windows stay at their default places.
+    pub fn guest_phys_bits(&self) -> Option<u8> {
+        None
+    }
+
     /// Returns struct with optional capabilities statuses.
     pub fn optional_capabilities(&self) -> OptionalCapabilities {
         OptionalCapabilities {

@@ -512,13 +512,12 @@ mod tests {
             pci_segment.end_of_mem32_area,
             arch::MEM_32BIT_DEVICES_START + arch::MEM_32BIT_DEVICES_SIZE - 1
         );
-        assert_eq!(
-            pci_segment.start_of_mem64_area,
-            arch::MEM_64BIT_DEVICES_START
-        );
+        // The 64-bit window is this host's (`DeviceWindows64`).
+        let windows = crate::vstate::vm::tests::host_device_windows();
+        assert_eq!(pci_segment.start_of_mem64_area, windows.mmio64_start);
         assert_eq!(
             pci_segment.end_of_mem64_area,
-            arch::MEM_64BIT_DEVICES_START + arch::MEM_64BIT_DEVICES_SIZE - 1
+            windows.mmio64_start + windows.mmio64_size - 1
         );
         assert_eq!(pci_segment.mmio_config_address, arch::PCI_MMCONFIG_START);
         assert_eq!(pci_segment.proximity_domain, 0);

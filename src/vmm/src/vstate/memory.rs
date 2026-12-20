@@ -64,6 +64,8 @@ pub enum MemoryError {
     ZeroSize,
     /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
     GuestMemoryTooLarge(usize, usize),
+    /// Guest memory up to {0:#x} exceeds the host's guest-physical address limit of {1:#x}
+    GuestMemoryPastAddressLimit(u64, u64),
     /// Memory region has zero slots
     ZeroSlots,
     /// Memory region of {region_size} bytes is not evenly divisible into {slot_count} slots

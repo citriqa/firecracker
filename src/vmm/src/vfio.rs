@@ -2648,7 +2648,8 @@ mod tests {
     fn assert_bars_dropped_cleanly(s: RelocationSetup) {
         drop(s.bars);
         let resource_allocator = s.vm.resource_allocator();
-        let empty = ResourceAllocator::new();
+        let empty =
+            ResourceAllocator::with_windows(&crate::vstate::vm::tests::host_device_windows());
         assert_eq!(resource_allocator.mmio32_memory, empty.mmio32_memory);
         assert_eq!(resource_allocator.mmio64_memory, empty.mmio64_memory);
     }

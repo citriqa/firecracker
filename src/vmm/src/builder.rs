@@ -193,8 +193,19 @@ pub fn build_microvm_for_boot(
         .as_ref()
         .ok_or(StartMicrovmError::MissingKernelConfig)?;
 
+    let cpu_template = vm_resources
+        .machine_config
+        .cpu_template
+        .get_cpu_template()?;
+
+    // KVM first: guest memory is laid out around the 64-bit device windows, which must lie below
+    // the guest-physical address limit KVM reports.
+    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
+    let device_windows = kvm
+        .device_windows()
+        .map_err(|e| StartMicrovmError::KvmVm(e.into()))?;
     let (guest_memory, mut memfd_backing) = vm_resources
-        .allocate_guest_memory()
+        .allocate_guest_memory(&device_windows)
         .map_err(StartMicrovmError::GuestMemory)?;
 
     // Clone the command-line so that a failed boot doesn't pollute the original.
@@ -205,12 +216,6 @@ pub fn build_microvm_for_boot(
         None => build_cmdline(DEFAULT_KERNEL_CMDLINE)?,
     };
 
-    let cpu_template = vm_resources
-        .machine_config
-        .cpu_template
-        .get_cpu_template()?;
-
-    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm)?;
@@ -1816,7 +1821,7 @@ pub(crate) mod tests {
             cmdline,
             &config,
             event_manager,
-            GuestAddress(512 << 30),
+            GuestAddress(crate::vstate::vm::tests::host_device_windows().past_mmio64_start),
         )
         .unwrap();
     }

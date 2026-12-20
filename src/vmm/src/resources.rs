@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use vm_memory::GuestAddress;
 
+use crate::arch::DeviceWindows64;
 use crate::cpu_config::templates::CustomCpuTemplate;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::logger::{LoggerConfig, info};
@@ -657,20 +658,25 @@ impl VmResources {
     /// When memory is memfd-backed, a single memfd is created for DRAM *and* the hotpluggable
     /// region, laid out like a guest memory snapshot file. The returned [`MemfdBacking`] must
     /// then be passed to [`Self::allocate_memory_region`] so that the hotpluggable region is
-    /// mapped from the same memfd, right after DRAM.
+    /// mapped from the same memfd, right after DRAM. DRAM is laid out around the 64-bit device
+    /// windows `windows` (`Kvm::device_windows`).
     pub fn allocate_guest_memory(
         &self,
+        windows: &DeviceWindows64,
     ) -> Result<(Vec<GuestRegionMmap>, Option<MemfdBacking>), MemoryError> {
-        self.allocate_guest_memory_backed(self.memfd_required())
+        self.allocate_guest_memory_backed(self.memfd_required(), windows)
     }
 
     /// [`Self::allocate_guest_memory`] with the memfd decision made by the caller.
     fn allocate_guest_memory_backed(
         &self,
         memfd: bool,
+        windows: &DeviceWindows64,
     ) -> Result<(Vec<GuestRegionMmap>, Option<MemfdBacking>), MemoryError> {
-        let regions =
-            crate::arch::arch_memory_regions(mib_to_bytes(self.machine_config.mem_size_mib))?;
+        let regions = crate::arch::arch_memory_regions(
+            mib_to_bytes(self.machine_config.mem_size_mib),
+            windows,
+        )?;
 
         if memfd {
             let mut backing = MemfdBacking::new(
@@ -907,18 +913,23 @@ mod tests {
         resources.set_memory_hotplug_config(HOTPLUG_CONFIG).unwrap();
         let dram_size = mib_to_bytes(resources.machine_config.mem_size_mib) as u64;
         // Right after DRAM, which does not start at guest address 0 on all architectures.
-        let hotplug_addr = crate::arch::arch_memory_regions(u64_to_usize(dram_size))
-            .unwrap()
-            .iter()
-            .map(|&(start, size)| start.0 + size as u64)
-            .max()
-            .map(GuestAddress)
-            .unwrap();
+        let hotplug_addr = crate::arch::arch_memory_regions(
+            u64_to_usize(dram_size),
+            &crate::arch::DeviceWindows64::DEFAULT,
+        )
+        .unwrap()
+        .iter()
+        .map(|&(start, size)| start.0 + size as u64)
+        .max()
+        .map(GuestAddress)
+        .unwrap();
         let hotplug_size = u64_to_usize(u32_mib_to_bytes(HOTPLUG_CONFIG.total_size_mib));
 
         // No vhost-user device: anonymous memory, for DRAM and the hotplug region alike.
         assert!(!resources.memfd_required());
-        let (regions, mut backing) = resources.allocate_guest_memory().unwrap();
+        let (regions, mut backing) = resources
+            .allocate_guest_memory(&crate::arch::DeviceWindows64::DEFAULT)
+            .unwrap();
         assert!(backing.is_none());
         assert!(regions.iter().all(|r| r.file_offset().is_none()));
         let region = resources
@@ -928,7 +939,9 @@ mod tests {
 
         // memfd: DRAM regions and then the hotplug region are mapped from one memfd, each at the
         // sum of the sizes of the regions before it, which is the layout of a snapshot file.
-        let (regions, mut backing) = resources.allocate_guest_memory_backed(true).unwrap();
+        let (regions, mut backing) = resources
+            .allocate_guest_memory_backed(true, &crate::arch::DeviceWindows64::DEFAULT)
+            .unwrap();
         let memfd = backing.as_ref().unwrap().file.as_raw_fd();
         let mut offset = 0;
         for region in &regions {
