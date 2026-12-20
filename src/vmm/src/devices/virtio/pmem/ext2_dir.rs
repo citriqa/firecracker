@@ -424,7 +424,9 @@ fn read_layout(dir: &Path) -> Result<(Ext2Region, Layout, Metadata), Ext2DirErro
     let mappings = dir.join(ext2::MAPPINGS_FILE);
     let layout = File::open(&mappings)
         .map_err(anyhow::Error::from)
-        .and_then(ext2::Layout::read)
+        // SAFETY: the layout stays unchanged while the microVM runs, as the files it maps do
+        // (`PmemExt2Config::layout`).
+        .and_then(|file| unsafe { ext2::Layout::map(&file) })
         .map_err(|e| Ext2DirError::ReadLayout(mappings, e))?;
     check_aligned(layout.size)?;
     let metadata_path = dir.join(ext2::METADATA_FILE);

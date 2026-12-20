@@ -80,7 +80,8 @@ pub struct PmemExt2Config {
     pub root_entries: Option<Vec<String>>,
     /// Host path of a prebuilt layout of the directory (the directory `mklayout` writes), to use
     /// instead of building the file system at start. It is only valid while the files below
-    /// `path_on_host` keep the contents and sizes they had when it was built.
+    /// `path_on_host` keep the contents and sizes they had when it was built, and must itself
+    /// stay unchanged while the microVM runs: it is mapped, not copied.
     pub layout: Option<String>,
 }
 

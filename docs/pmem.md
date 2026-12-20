@@ -174,7 +174,8 @@ of the [`ext2` crate](https://github.com/citriqa/crosvm-ext2):
 - `layout` - host path of a prebuilt layout (the directory `mklayout` writes),
   which determines the size and the entries itself. A layout is only valid while
   the files below `path_on_host` keep the contents and sizes they had when it was
-  built.
+  built, and must itself stay unchanged while the microVM runs: it is mapped, not
+  copied.
 
 ```json
 "pmem": [
