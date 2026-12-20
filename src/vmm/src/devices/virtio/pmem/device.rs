@@ -17,7 +17,7 @@ use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::pmem::PMEM_QUEUE_SIZE;
-use crate::devices::virtio::pmem::ext2_dir::{self, Ext2DirError};
+use crate::devices::virtio::pmem::ext2_dir::{self, Ext2DirError, Ext2Mapper, LazyMapping};
 use crate::devices::virtio::pmem::metrics::{METRICS, PmemMetrics};
 use crate::devices::virtio::queue::{
     DescriptorChain, InvalidAvailIdx, Queue, QueueConfig, QueueError,
@@ -25,6 +25,7 @@ use crate::devices::virtio::queue::{
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::logger::{IncMetric, error, info, warn};
 use crate::rate_limiter::{BucketUpdate, RateLimiter, TokenType};
+use crate::seccomp::BpfProgram;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::pmem::{PmemConfig, PmemExt2Config};
 use crate::vstate::memory::{ByteValued, Bytes, GuestMemoryMmap};
@@ -179,6 +180,9 @@ pub struct PmemMmap {
     pub file_len: u64,
     pub mmap_ptr: u64,
     pub mmap_len: u64,
+    /// The thread that maps an ext2 region's files lazily, while it does: dropped (stopped)
+    /// before the region is unmapped.
+    pub ext2_mapper: Option<Ext2Mapper>,
 }
 
 impl PmemMmap {
@@ -257,24 +261,49 @@ impl PmemMmap {
             file_len,
             mmap_ptr: mmap_ptr as u64,
             mmap_len,
+            ext2_mapper: None,
         })
     }
 
-    /// Maps the ext2 file system of the directory at `path` (see `ext2_dir`).
-    pub fn new_ext2(path: &str, config: &PmemExt2Config) -> Result<Self, PmemError> {
-        let (ptr, len) = ext2_dir::map_region(Path::new(path), config)?.into_raw();
+    /// Maps the ext2 file system of the directory at `path` (see `ext2_dir`): with
+    /// `mapper_filter`, the seccomp filter of the thread that maps its files lazily, if a
+    /// userfaultfd can serve the region; otherwise all at once.
+    pub fn new_ext2(
+        id: &str,
+        path: &str,
+        config: &PmemExt2Config,
+        mapper_filter: Option<Arc<BpfProgram>>,
+    ) -> Result<Self, PmemError> {
+        let lazy = match mapper_filter {
+            Some(seccomp_filter) => Some(LazyMapping {
+                id: id.to_string(),
+                seccomp_filter,
+            }),
+            None => {
+                warn!(
+                    "pmem {id}: no seccomp filter for the pmem_mapper thread; mapping every file \
+                     before the microVM runs"
+                );
+                None
+            }
+        };
+        let (region, ext2_mapper) = ext2_dir::map_region(Path::new(path), config, lazy)?;
+        let (ptr, len) = region.into_raw();
         let len = len as u64;
         Ok(Self {
             // The whole region is what a flush covers.
             file_len: len,
             mmap_ptr: ptr as u64,
             mmap_len: len,
+            ext2_mapper,
         })
     }
 }
 
 impl Drop for PmemMmap {
     fn drop(&mut self) {
+        // The mapping thread maps into the region until it is stopped.
+        drop(self.ext2_mapper.take());
         // SAFETY: `mmap_ptr` is a valid pointer since PmemMmap can only be created via `new()`.
         //         `mmap_len` is the same value used for the original mmap call.
         unsafe {
@@ -315,9 +344,22 @@ impl Pmem {
     // a multiple of 2MB
     pub const ALIGNMENT: u64 = 2 * 1024 * 1024;
 
-    /// Create a new Pmem device with a backing file at `disk_image_path` path.
-    pub fn new(vm: Arc<KvmVm>, config: PmemConfig) -> Result<Self, PmemError> {
-        Self::new_with_queues(vm, config, vec![Queue::new(PMEM_QUEUE_SIZE)], 0u64, None)
+    /// Create a new Pmem device with a backing file at `disk_image_path` path. `mapper_filter` is
+    /// the seccomp filter of the thread that maps an ext2 device's files lazily (see
+    /// `PmemMmap::new_ext2`).
+    pub fn new(
+        vm: Arc<KvmVm>,
+        config: PmemConfig,
+        mapper_filter: Option<Arc<BpfProgram>>,
+    ) -> Result<Self, PmemError> {
+        Self::new_with_queues(
+            vm,
+            config,
+            vec![Queue::new(PMEM_QUEUE_SIZE)],
+            0u64,
+            None,
+            mapper_filter,
+        )
     }
 
     /// Create a new Pmem device with a backing file at `disk_image_path` path using a pre-created
@@ -328,9 +370,12 @@ impl Pmem {
         queues: Vec<Queue>,
         acked_features: u64,
         config_space: Option<ConfigSpace>,
+        mapper_filter: Option<Arc<BpfProgram>>,
     ) -> Result<Self, PmemError> {
         let mmap = match &config.ext2 {
-            Some(ext2) => PmemMmap::new_ext2(&config.path_on_host, ext2)?,
+            Some(ext2) => {
+                PmemMmap::new_ext2(&config.id, &config.path_on_host, ext2, mapper_filter)?
+            }
             None => PmemMmap::new(&config.path_on_host, config.read_only)?,
         };
 
@@ -670,7 +715,7 @@ mod tests {
             read_only: false,
             ..Default::default()
         };
-        let mut pmem = Pmem::new(vm, config).unwrap();
+        let mut pmem = Pmem::new(vm, config, None).unwrap();
         crate::devices::virtio::test_utils::check_queue_accessors(&mut pmem);
     }
 
@@ -687,7 +732,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            Pmem::new(vm.clone(), config).unwrap_err(),
+            Pmem::new(vm.clone(), config, None).unwrap_err(),
             PmemError::BackingFile(_),
         ));
 
@@ -701,7 +746,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            Pmem::new(vm.clone(), config).unwrap_err(),
+            Pmem::new(vm.clone(), config, None).unwrap_err(),
             PmemError::BackingFileZeroSize,
         ));
 
@@ -713,7 +758,7 @@ mod tests {
             read_only: false,
             ..Default::default()
         };
-        Pmem::new(vm.clone(), config).unwrap();
+        Pmem::new(vm.clone(), config, None).unwrap();
     }
 
     #[test]
@@ -732,7 +777,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let pmem = Pmem::new(vm.clone(), config).unwrap();
+        let pmem = Pmem::new(vm.clone(), config, None).unwrap();
         assert_eq!(pmem.guest_region.config_space.size, 32 << 20);
         assert_eq!(pmem.mmap.mmap_len, 32 << 20);
     }
@@ -752,7 +797,7 @@ mod tests {
             read_only: false,
             ..Default::default()
         };
-        let mut pmem = Pmem::new(vm.clone(), config).unwrap();
+        let mut pmem = Pmem::new(vm.clone(), config, None).unwrap();
 
         let mem = default_mem();
         let interrupt = default_interrupt();

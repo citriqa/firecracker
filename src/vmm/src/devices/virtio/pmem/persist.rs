@@ -11,6 +11,7 @@ use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDe
 use crate::devices::virtio::pmem::{PMEM_NUM_QUEUES, PMEM_QUEUE_SIZE};
 use crate::rate_limiter::RateLimiter;
 use crate::rate_limiter::persist::RateLimiterState;
+use crate::seccomp::BpfProgram;
 use crate::snapshot::Persist;
 use crate::vmm_config::pmem::PmemConfig;
 use crate::vstate::memory::GuestMemoryMmap;
@@ -28,6 +29,8 @@ pub struct PmemState {
 pub struct PmemConstructorArgs<'a> {
     pub mem: &'a GuestMemoryMmap,
     pub vm: Arc<KvmVm>,
+    /// The seccomp filter of the thread that maps an ext2 device's files lazily.
+    pub mapper_filter: Option<Arc<BpfProgram>>,
 }
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -73,6 +76,7 @@ impl<'a> Persist<'a> for Pmem {
             queues,
             state.virtio_state.acked_features,
             Some(state.config_space),
+            constructor_args.mapper_filter,
         )?;
         pmem.rate_limiter = RateLimiter::restore((), &state.rate_limiter_state)
             .map_err(PmemPersistError::RateLimiter)?;
@@ -106,7 +110,7 @@ mod tests {
         };
         let guest_mem = default_mem();
         let vm = Arc::new(setup_vm());
-        let pmem = Pmem::new(vm.clone(), config).unwrap();
+        let pmem = Pmem::new(vm.clone(), config, None).unwrap();
 
         // Save the block device.
         let pmem_state = pmem.save();
@@ -119,6 +123,7 @@ mod tests {
             PmemConstructorArgs {
                 mem: &guest_mem,
                 vm: vm.clone(),
+                mapper_filter: None,
             },
             &restored_state,
         )
@@ -173,7 +178,7 @@ mod tests {
         };
         let guest_mem = default_mem();
         let vm = Arc::new(setup_vm());
-        let pmem = Pmem::new(vm.clone(), config).unwrap();
+        let pmem = Pmem::new(vm.clone(), config, None).unwrap();
 
         let pmem_state = pmem.save();
         let serialized_data = bitcode::serialize(&pmem_state).unwrap();
@@ -184,6 +189,7 @@ mod tests {
             PmemConstructorArgs {
                 mem: &guest_mem,
                 vm: vm.clone(),
+                mapper_filter: None,
             },
             &restored_state,
         )
@@ -209,7 +215,7 @@ mod tests {
         };
         let guest_mem = default_mem();
         let vm = Arc::new(setup_vm());
-        let pmem = Pmem::new(vm.clone(), config).unwrap();
+        let pmem = Pmem::new(vm.clone(), config, None).unwrap();
 
         let mut pmem_state = pmem.save();
         drop(pmem);
@@ -220,6 +226,7 @@ mod tests {
             PmemConstructorArgs {
                 mem: &guest_mem,
                 vm: vm.clone(),
+                mapper_filter: None,
             },
             &pmem_state,
         )

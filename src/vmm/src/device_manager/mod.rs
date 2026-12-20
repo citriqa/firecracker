@@ -681,7 +681,8 @@ impl DeviceManager {
             return Err(PmemConfigError::Ext2Hotplug.into());
         }
 
-        let pmem = Pmem::new(vm.clone(), config).map_err(PmemConfigError::from)?;
+        // Not ext2 (refused above): no mapping thread.
+        let pmem = Pmem::new(vm.clone(), config, None).map_err(PmemConfigError::from)?;
         Ok(Arc::new(Mutex::new(pmem)))
     }
 
@@ -875,6 +876,7 @@ impl DevicesState {
         &self,
         vm: &Arc<KvmVm>,
         mem: &GuestMemoryMmap,
+        mapper_filter: Option<Arc<BpfProgram>>,
     ) -> Result<Vec<Pmem>, DeviceManagerPersistError> {
         let states: Vec<&PmemState> = match &self.virtio_state {
             VirtioDevicesState::Mmio(state) => {
@@ -894,6 +896,7 @@ impl DevicesState {
                     PmemConstructorArgs {
                         mem,
                         vm: vm.clone(),
+                        mapper_filter: mapper_filter.clone(),
                     },
                     state,
                 )
@@ -1738,7 +1741,7 @@ pub(crate) mod tests {
             read_only: false,
             ..Default::default()
         };
-        let pmem = Pmem::new(vmm.vm.as_kvm().unwrap().clone(), cfg).unwrap();
+        let pmem = Pmem::new(vmm.vm.as_kvm().unwrap().clone(), cfg, None).unwrap();
         pci_devices_mut(&mut vmm.device_manager)
             .attach_pci_virtio_device(
                 vmm.vm.as_kvm().unwrap(),

@@ -1136,7 +1136,7 @@ mod tests {
         let vm_resources = &mut VmResources::default();
         let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
         let pmem_devices = device_manager_state
-            .restore_pmem_devices(&kvm_vm, kvm_vm.guest_memory())
+            .restore_pmem_devices(&kvm_vm, kvm_vm.guest_memory(), None)
             .unwrap();
         let restore_args = PciDevicesConstructorArgs {
             vm: &kvm_vm,
@@ -1324,7 +1324,7 @@ mod tests {
 
         let kvm_vm = restored_vmm.vm.as_kvm().unwrap().clone();
         let pmem_devices = device_manager_state
-            .restore_pmem_devices(&kvm_vm, kvm_vm.guest_memory())
+            .restore_pmem_devices(&kvm_vm, kvm_vm.guest_memory(), None)
             .unwrap();
         let restored = PciDevices::restore(
             PciDevicesConstructorArgs {

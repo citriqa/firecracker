@@ -16,10 +16,16 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
 use ext2::{Layout, LayoutSource};
+use userfaultfd::{Event as UffdEvent, IoctlFlags, Uffd, UffdBuilder};
 
 use crate::arch::host_page_size;
+use crate::logger::{info, warn};
+use crate::seccomp::{BpfProgram, apply_filter};
 use crate::utils::u64_to_usize;
 use crate::vmm_config::pmem::PmemExt2Config;
 
@@ -49,6 +55,8 @@ pub enum Ext2DirError {
     BadMapping(u64, u64),
     /// Cannot map {0:?}: {1}
     Map(PathBuf, std::io::Error),
+    /// Cannot spawn the mapping thread: {0}
+    Spawn(std::io::Error),
 }
 
 /// An ext2 region in this process's memory: unmapped when dropped, unless it is handed over with
@@ -66,7 +74,25 @@ impl Ext2Region {
         std::mem::forget(self);
         raw
     }
+
+    fn range(&self) -> RegionRange {
+        RegionRange {
+            ptr: self.ptr,
+            len: self.len,
+        }
+    }
 }
+
+/// Where a region is, for the code that maps into it while its owner keeps it mapped.
+#[derive(Debug, Clone, Copy)]
+struct RegionRange {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the address of a mapping; the mapping thread uses it only while the region's owner
+// keeps the region mapped (`Ext2Mapper` is stopped before the region is unmapped).
+unsafe impl Send for RegionRange {}
 
 impl Drop for Ext2Region {
     fn drop(&mut self) {
@@ -83,11 +109,262 @@ enum Metadata {
     File(PathBuf, File),
 }
 
-/// Creates the region of the ext2 file system of the directory `root` and maps all of it.
-pub fn map_region(root: &Path, config: &PmemExt2Config) -> Result<Ext2Region, Ext2DirError> {
+/// What the mapping thread of a device needs, to map its files lazily.
+#[derive(Debug)]
+pub struct LazyMapping {
+    /// The device's id, which names the thread.
+    pub id: String,
+    /// The thread's seccomp filter (the `pmem_mapper` category).
+    pub seccomp_filter: Arc<BpfProgram>,
+}
+
+/// Creates the region of the ext2 file system of the directory `root`.
+///
+/// With `lazy`, the region is registered with a userfaultfd and returned at once, with the
+/// thread that maps the files (`Ext2Mapper`): on the first access to them, or in the background,
+/// whichever comes first. Without it, or if no userfaultfd can serve the region, every file is
+/// mapped before this returns.
+pub fn map_region(
+    root: &Path,
+    config: &PmemExt2Config,
+    lazy: Option<LazyMapping>,
+) -> Result<(Ext2Region, Option<Ext2Mapper>), Ext2DirError> {
     let (region, layout, metadata) = prepare(root, config)?;
-    map_all(&region, root, &layout, metadata)?;
-    Ok(region)
+    check_mappings(&layout, region.len)?;
+    let mut files = OpenFiles::new(root.to_path_buf(), metadata);
+    if let Some(lazy) = lazy {
+        match register_userfaultfd(&region) {
+            Ok(uffd) => {
+                let mapper = Ext2Mapper::spawn(uffd, region.range(), layout, files, lazy)?;
+                return Ok((region, Some(mapper)));
+            }
+            Err(err) => warn!(
+                "pmem {}: mapping every file before the microVM runs, as no userfaultfd can \
+                 serve the region: {err}",
+                lazy.id
+            ),
+        }
+    }
+    map_all(region.range(), &layout, &mut files)?;
+    Ok((region, None))
+}
+
+/// Maps every mapping of `layout` over `region`. The mappings must have passed `check_mappings`.
+fn map_all(
+    region: RegionRange,
+    layout: &Layout,
+    files: &mut OpenFiles,
+) -> Result<(), Ext2DirError> {
+    for m in &layout.mappings {
+        map_over(region, layout, m, files)?;
+    }
+    Ok(())
+}
+
+/// A userfaultfd that sees the faults of KVM (kernel-mode faults) as well as of this process in
+/// `region`, all of which is registered for missing pages.
+fn register_userfaultfd(region: &Ext2Region) -> Result<Uffd, userfaultfd::Error> {
+    let uffd = UffdBuilder::new()
+        .close_on_exec(true)
+        // The mapping thread reads the faults between mappings, without waiting for them.
+        .non_blocking(true)
+        // KVM's accesses to guest memory are kernel-mode faults.
+        .user_mode_only(false)
+        .require_ioctls(IoctlFlags::API | IoctlFlags::REGISTER)
+        .create()?;
+    let ioctls = uffd.register(region.ptr.cast(), region.len)?;
+    let needed = IoctlFlags::WAKE | IoctlFlags::ZEROPAGE;
+    if !ioctls.contains(needed) {
+        return Err(userfaultfd::Error::UnsupportedIoctls(ioctls));
+    }
+    Ok(uffd)
+}
+
+/// The thread that maps the files of a region registered with a userfaultfd, in the order of the
+/// layout, and maps the file a fault is on before the next. A fault in free space gets the zero
+/// page. Once every file is mapped, the thread closes the userfaultfd, which releases what is
+/// left registered (the free space, which then faults as ordinary memory) and lets the faults
+/// that came meanwhile retry, and ends.
+///
+/// Dropping the handle stops the thread and waits for it: the region must stay mapped until then.
+#[derive(Debug)]
+pub struct Ext2Mapper {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Ext2Mapper {
+    fn spawn(
+        uffd: Uffd,
+        region: RegionRange,
+        layout: Layout,
+        files: OpenFiles,
+        lazy: LazyMapping,
+    ) -> Result<Self, Ext2DirError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut work = LazyFiles::new(uffd, region, layout, files, lazy.id.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name(format!("fc_pmem_{}", lazy.id))
+            .spawn(move || {
+                if let Err(err) = apply_filter(&lazy.seccomp_filter) {
+                    panic!("Failed to apply seccomp filter on pmem mapper: {err}");
+                }
+                work.run();
+            })
+            .map_err(Ext2DirError::Spawn)?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Ext2Mapper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            // A panic of the thread has been reported by the panic hook already.
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The state of the mapping thread.
+struct LazyFiles {
+    uffd: Uffd,
+    region: RegionRange,
+    layout: Layout,
+    files: OpenFiles,
+    /// Indices of the layout's mappings, by their offset in the region.
+    by_offset: Vec<usize>,
+    /// Whether each mapping of the layout is mapped.
+    mapped: Vec<bool>,
+    id: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl LazyFiles {
+    fn new(
+        uffd: Uffd,
+        region: RegionRange,
+        layout: Layout,
+        files: OpenFiles,
+        id: String,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        let mut by_offset: Vec<usize> = (0..layout.mappings.len()).collect();
+        by_offset.sort_unstable_by_key(|&i| layout.mappings[i].mem_offset);
+        let mapped = vec![false; layout.mappings.len()];
+        Self {
+            uffd,
+            region,
+            layout,
+            files,
+            by_offset,
+            mapped,
+            id,
+            stop,
+        }
+    }
+
+    /// Maps every mapping, serving the faults that come meanwhile first. Returns when all are
+    /// mapped or the thread is to stop; dropping `self` then closes the userfaultfd.
+    fn run(&mut self) {
+        let start = std::time::Instant::now();
+        let mut faults = 0;
+        for i in 0..self.layout.mappings.len() {
+            faults += self.serve_faults();
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            self.map(i, false);
+        }
+        info!(
+            "pmem {}: {} mappings done in {} us, {faults} faults served meanwhile",
+            self.id,
+            self.layout.mappings.len(),
+            start.elapsed().as_micros()
+        );
+    }
+
+    /// Serves the pending faults, and returns how many there were.
+    fn serve_faults(&mut self) -> usize {
+        let mut faults = 0;
+        loop {
+            let event = match self.uffd.read_event() {
+                Ok(Some(event)) => event,
+                Ok(None) => return faults,
+                Err(err) => panic!("pmem {}: cannot read a userfaultfd event: {err}", self.id),
+            };
+            // Only missing-page faults are registered for.
+            let UffdEvent::Pagefault { addr, .. } = event else {
+                continue;
+            };
+            faults += 1;
+            let offset = (addr as usize)
+                .checked_sub(self.region.ptr as usize)
+                .filter(|offset| *offset < self.region.len)
+                .unwrap_or_else(|| {
+                    panic!("pmem {}: fault at {addr:?} outside the region", self.id)
+                });
+            match self.containing(offset) {
+                Some(i) => self.map(i, true),
+                None => self.zero_page(offset),
+            }
+        }
+    }
+
+    /// The mapping whose pages contain `offset`, if one does.
+    fn containing(&self, offset: usize) -> Option<usize> {
+        let page = host_page_size();
+        let i = self
+            .by_offset
+            .partition_point(|&i| u64_to_usize(self.layout.mappings[i].mem_offset) <= offset);
+        let i = *self.by_offset.get(i.checked_sub(1)?)?;
+        let m = &self.layout.mappings[i];
+        let end = u64_to_usize(m.mem_offset + m.length).next_multiple_of(page);
+        (offset < end).then_some(i)
+    }
+
+    /// Maps mapping `i` unless it is mapped already, and with `wake`, wakes the faults on it. A
+    /// mapping that fails panics: the guest's access to it could never complete.
+    fn map(&mut self, i: usize, wake: bool) {
+        let m = &self.layout.mappings[i];
+        if !self.mapped[i] {
+            if let Err(err) = map_over(self.region, &self.layout, m, &mut self.files) {
+                panic!("pmem {}: {err}", self.id);
+            }
+            self.mapped[i] = true;
+        }
+        if wake {
+            let len = u64_to_usize(m.length).next_multiple_of(host_page_size());
+            // SAFETY: the range lies within the region (`check_mappings`).
+            let start = unsafe { self.region.ptr.add(u64_to_usize(m.mem_offset)) };
+            if let Err(err) = self.uffd.wake(start.cast(), len) {
+                panic!("pmem {}: cannot wake a fault: {err}", self.id);
+            }
+        }
+    }
+
+    /// Fills the page at `offset`, free space of the file system, with zeros, and wakes the faults
+    /// on it.
+    fn zero_page(&mut self, offset: usize) {
+        let page = host_page_size();
+        // SAFETY: the page lies within the region (`serve_faults`).
+        let start = unsafe { self.region.ptr.add(offset / page * page) };
+        // SAFETY: the page is free space of the region, where nothing is mapped and which
+        // nothing refers to.
+        match unsafe { self.uffd.zeropage(start.cast(), page, true) } {
+            Ok(_) => {}
+            // Filled for an earlier fault on it, whose wake-up this fault came too late for.
+            Err(userfaultfd::Error::ZeropageFailed(errno)) if errno as i32 == libc::EEXIST => {
+                if let Err(err) = self.uffd.wake(start.cast(), page) {
+                    panic!("pmem {}: cannot wake a fault: {err}", self.id);
+                }
+            }
+            Err(err) => panic!("pmem {}: cannot fill free space: {err}", self.id),
+        }
+    }
 }
 
 /// The region with its metadata in place or the layout's to map, and the mappings to make.
@@ -99,20 +376,6 @@ fn prepare(
         None => build(root, config),
         Some(dir) => read_layout(Path::new(dir)),
     }
-}
-
-/// Maps every mapping of `layout` over `region`.
-fn map_all(
-    region: &Ext2Region,
-    root: &Path,
-    layout: &Layout,
-    metadata: Metadata,
-) -> Result<(), Ext2DirError> {
-    let mut files = OpenFiles::new(root, metadata);
-    for m in &layout.mappings {
-        map_over(region, layout, m, &mut files)?;
-    }
-    Ok(())
 }
 
 /// Builds the file system's metadata in a region of its own. The files' layout lists their
@@ -200,15 +463,15 @@ fn check_aligned(size: u32) -> Result<(), Ext2DirError> {
 
 /// The files a layout maps, opened as their mappings come: a file larger than 12 blocks has
 /// several mappings one after another, and is opened once for them.
-struct OpenFiles<'a> {
-    root: &'a Path,
+struct OpenFiles {
+    root: PathBuf,
     metadata: Metadata,
     /// The file of the last mapping.
     last: Option<(PathBuf, File)>,
 }
 
-impl<'a> OpenFiles<'a> {
-    fn new(root: &'a Path, metadata: Metadata) -> Self {
+impl OpenFiles {
+    fn new(root: PathBuf, metadata: Metadata) -> Self {
         Self {
             root,
             metadata,
@@ -245,26 +508,44 @@ impl<'a> OpenFiles<'a> {
     }
 }
 
-/// Maps mapping `m` of `layout` over `region`, replacing what is there.
+/// Checks that every mapping of `layout` is a page-aligned range of a region of `len` bytes, from
+/// a page-aligned offset of its source, and that the mappings do not overlap.
+fn check_mappings(layout: &Layout, len: usize) -> Result<(), Ext2DirError> {
+    let page = host_page_size() as u64;
+    let mut ranges = Vec::with_capacity(layout.mappings.len());
+    for m in &layout.mappings {
+        let bad = || Ext2DirError::BadMapping(m.mem_offset, m.length);
+        let end = m.mem_offset.checked_add(m.length).ok_or_else(bad)?;
+        if end > len as u64
+            || m.length == 0
+            || !m.mem_offset.is_multiple_of(page)
+            || !m.file_offset.is_multiple_of(page)
+            || libc::off_t::try_from(m.file_offset).is_err()
+        {
+            return Err(bad());
+        }
+        ranges.push((m.mem_offset, end.next_multiple_of(page)));
+    }
+    ranges.sort_unstable();
+    if let Some(w) = ranges.windows(2).find(|w| w[0].1 > w[1].0) {
+        return Err(Ext2DirError::BadMapping(w[1].0, w[1].1 - w[1].0));
+    }
+    Ok(())
+}
+
+/// Maps mapping `m` of `layout` over `region`, replacing what is there. The mapping must have
+/// passed `check_mappings`.
 fn map_over(
-    region: &Ext2Region,
+    region: RegionRange,
     layout: &Layout,
     m: &ext2::LayoutMapping,
     files: &mut OpenFiles,
 ) -> Result<(), Ext2DirError> {
-    let page = host_page_size() as u64;
-    let in_region = m
-        .mem_offset
-        .checked_add(m.length)
-        .is_some_and(|end| end <= region.len as u64);
-    if !in_region || !m.mem_offset.is_multiple_of(page) || !m.file_offset.is_multiple_of(page) {
-        return Err(Ext2DirError::BadMapping(m.mem_offset, m.length));
-    }
     let (path, file) = files.get(layout, m.source)?;
-    let file_offset = libc::off_t::try_from(m.file_offset)
-        .map_err(|_| Ext2DirError::BadMapping(m.mem_offset, m.length))?;
-    // SAFETY: the range lies within the region, which owns it; `MAP_FIXED` replaces what is
-    // there, which nothing refers to but the region. The result is checked.
+    let file_offset = libc::off_t::try_from(m.file_offset).expect("checked by check_mappings");
+    // SAFETY: the range lies within the region (`check_mappings`), which its owner keeps mapped;
+    // `MAP_FIXED` replaces what is there, which nothing refers to but the region. The result is
+    // checked.
     let ptr = unsafe {
         libc::mmap(
             region.ptr.add(u64_to_usize(m.mem_offset)).cast(),
@@ -309,6 +590,15 @@ mod tests {
         dir
     }
 
+    /// The region of `config`, mapped at once, and its layout.
+    fn map_eagerly(root: &Path, config: &PmemExt2Config) -> (Ext2Region, Layout) {
+        let (region, layout, metadata) = prepare(root, config).unwrap();
+        check_mappings(&layout, region.len).unwrap();
+        let mut files = OpenFiles::new(root.to_path_buf(), metadata);
+        map_all(region.range(), &layout, &mut files).unwrap();
+        (region, layout)
+    }
+
     fn entries() -> Option<Vec<String>> {
         Some(["a", "empty", "link"].map(String::from).to_vec())
     }
@@ -348,9 +638,8 @@ mod tests {
             root_entries: entries(),
             layout: None,
         };
-        let (region, layout, metadata) = prepare(src.as_path(), &config).unwrap();
+        let (region, layout) = map_eagerly(src.as_path(), &config);
         assert_eq!(region.len, 16 << 20);
-        map_all(&region, src.as_path(), &layout, metadata).unwrap();
         // One of "small", two of "big": its 12 direct blocks, and the rest through an indirect
         // block. Empty files and symlinks have none.
         assert_eq!(check_files(&region, src.as_path(), &layout), 3);
@@ -364,12 +653,61 @@ mod tests {
     #[test]
     fn test_prebuilt_layout() {
         let src = source_dir();
+        let (out, expected) = prebuilt_layout(src.as_path());
+
+        let config = layout_config(&out);
+        let (region, layout) = map_eagerly(src.as_path(), &config);
+        assert_eq!(check_files(&region, src.as_path(), &layout), 3);
+        // Everything but the files is the metadata as built, free space included: zero.
+        let mut region_bytes = bytes(&region).to_vec();
+        let mut expected = expected;
+        for m in &layout.mappings {
+            if let LayoutSource::File(_) = m.source {
+                let range = u64_to_usize(m.mem_offset)..u64_to_usize(m.mem_offset + m.length);
+                region_bytes[range.clone()].fill(0);
+                expected[range].fill(0);
+            }
+        }
+        assert!(region_bytes == expected, "metadata differs from the build");
+    }
+
+    #[test]
+    fn test_lazy() {
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        let config = layout_config(&out);
+        let (eager, _) = map_eagerly(src.as_path(), &config);
+
+        let (region, mapper) = map_region(
+            src.as_path(),
+            &config,
+            Some(LazyMapping {
+                id: "lazy".into(),
+                seccomp_filter: Arc::new(vec![]),
+            }),
+        )
+        .unwrap();
+        // Needs a userfaultfd that sees kernel-mode faults: access to /dev/userfaultfd, or
+        // CAP_SYS_PTRACE.
+        assert!(mapper.is_some(), "no userfaultfd, mapped eagerly");
+        // Reading every page faults on whatever the thread has not mapped yet: files, metadata
+        // and free space alike.
+        assert!(
+            bytes(&region) == bytes(&eager),
+            "lazily mapped region differs"
+        );
+        drop(mapper);
+    }
+
+    /// A layout of `source_dir`, written by the ext2 crate into a new directory, and the region
+    /// the crate built for it, before any file is mapped.
+    fn prebuilt_layout(src: &Path) -> (TempDir, Vec<u8>) {
         let out = TempDir::new().unwrap();
         let built = ext2::Builder {
             blocks_per_group: BLOCKS_PER_GROUP,
             inodes_per_group: INODES_PER_GROUP,
             size: BLOCK_GROUP_SIZE,
-            root_dir: Some(src.as_path().to_path_buf()),
+            root_dir: Some(src.to_path_buf()),
             root_entries: entries().map(|e| e.into_iter().map(OsString::from).collect()),
             reproducible: Some(ext2::ReproducibleMetadata {
                 uid: 0,
@@ -383,29 +721,19 @@ mod tests {
         .build()
         .unwrap();
         built.write_layout(out.as_path()).unwrap();
-        let (expected, _) = built.into_file_layout().unwrap();
-        // SAFETY: `expected` is a valid mapping of its size, only read here.
-        let expected = unsafe { std::slice::from_raw_parts(expected.as_ptr(), expected.size()) };
+        let (mem, _) = built.into_file_layout().unwrap();
+        // SAFETY: `mem` is a valid mapping of its size, only read here.
+        let mem = unsafe { std::slice::from_raw_parts(mem.as_ptr(), mem.size()) }.to_vec();
+        (out, mem)
+    }
 
-        let config = PmemExt2Config {
+    /// The configuration of a device from the layout in `out`.
+    fn layout_config(out: &TempDir) -> PmemExt2Config {
+        PmemExt2Config {
             size_mib: None,
             root_entries: None,
             layout: Some(out.as_path().to_str().unwrap().to_string()),
-        };
-        let (region, layout, metadata) = prepare(src.as_path(), &config).unwrap();
-        map_all(&region, src.as_path(), &layout, metadata).unwrap();
-        assert_eq!(check_files(&region, src.as_path(), &layout), 3);
-        // Everything but the files is the metadata as built, free space included: zero.
-        let mut region_bytes = bytes(&region).to_vec();
-        let mut expected = expected.to_vec();
-        for m in &layout.mappings {
-            if let LayoutSource::File(_) = m.source {
-                let range = u64_to_usize(m.mem_offset)..u64_to_usize(m.mem_offset + m.length);
-                region_bytes[range.clone()].fill(0);
-                expected[range].fill(0);
-            }
         }
-        assert!(region_bytes == expected, "metadata differs from the build");
     }
 
     #[test]
@@ -417,7 +745,7 @@ mod tests {
             layout: Some(src.as_path().join("nowhere").to_str().unwrap().to_string()),
         };
         assert!(matches!(
-            map_region(src.as_path(), &config).unwrap_err(),
+            map_region(src.as_path(), &config, None).unwrap_err(),
             Ext2DirError::ReadLayout(..)
         ));
     }
@@ -447,7 +775,7 @@ mod tests {
             layout: Some(out.as_path().to_str().unwrap().to_string()),
         };
         assert!(matches!(
-            map_region(src.as_path(), &config).unwrap_err(),
+            map_region(src.as_path(), &config, None).unwrap_err(),
             Ext2DirError::Open(path, _) if path.ends_with("a/small")
         ));
     }

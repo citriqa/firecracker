@@ -78,10 +78,13 @@ determined by the arch-libc combinations). You can view them in
 `resources/seccomp`.
 
 At the top level, the file contains an object that maps thread categories to
-seccomp filters. Firecracker allows the `vmm`, `api`, `vcpu`, and `blk_worker`
-categories. The `vmm`, `api`, and `vcpu` categories are mandatory. The
-`blk_worker` category is optional and is needed only when a block device uses a
-dedicated worker thread.
+seccomp filters. Firecracker allows the `vmm`, `api`, `vcpu`, `blk_worker` and
+`pmem_mapper` categories. The `vmm`, `api`, and `vcpu` categories are mandatory.
+The `blk_worker` category is optional and is needed only when a block device
+uses a dedicated worker thread. The `pmem_mapper` category is optional too: it
+is the filter of the thread that maps the files of an
+[ext2 pmem device](pmem.md#ext2-file-systems-of-host-directories) lazily;
+without it, such a device maps all of its files before the microVM runs.
 
 ```
 {
@@ -94,7 +97,8 @@ dedicated worker thread.
     },
     "api": {...},
     "vcpu": {...},
-    "blk_worker": {...}
+    "blk_worker": {...},
+    "pmem_mapper": {...}
 }
 ```
 

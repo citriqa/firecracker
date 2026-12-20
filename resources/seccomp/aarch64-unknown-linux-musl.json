@@ -2139,5 +2139,177 @@
                 "comment": "Used by disk update"
             }
         ]
+    },
+    "pmem_mapper": {
+        "default_action": "trap",
+        "filter_action": "allow",
+        "filter": [
+            {
+                "syscall": "read",
+                "comment": "Reads the faults of the userfaultfd"
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Fills free space of the region with the zero page",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3223366148,
+                        "comment": "UFFDIO_ZEROPAGE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Wakes the faults on a range once it is mapped",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 2148575746,
+                        "comment": "UFFDIO_WAKE"
+                    }
+                ]
+            },
+            {
+                "syscall": "openat",
+                "comment": "Opens the files of the region"
+            },
+            {
+                "syscall": "close",
+                "comment": "Closes each file once mapped, and the userfaultfd at the end"
+            },
+            {
+                "syscall": "mmap",
+                "comment": "Maps a file over its part of the region",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 17,
+                        "comment": "libc::MAP_SHARED | libc::MAP_FIXED"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "libc::PROT_READ"
+                    }
+                ]
+            },
+            {
+                "syscall": "mmap",
+                "comment": "Allocator growth",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 34,
+                        "comment": "libc::MAP_ANONYMOUS | libc::MAP_PRIVATE"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": {
+                            "masked_eq": 4
+                        },
+                        "val": 0,
+                        "comment": "Ensure PROT_EXEC is not set"
+                    }
+                ]
+            },
+            {
+                "syscall": "munmap",
+                "comment": "Freeing large allocations, and the signal stack when the thread ends"
+            },
+            {
+                "syscall": "brk",
+                "comment": "Called for expanding the heap"
+            },
+            {
+                "syscall": "mremap",
+                "comment": "Used for re-allocating large memory regions, for example vectors"
+            },
+            {
+                "syscall": "madvise",
+                "comment": "Triggered by musl for some customer workloads",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4,
+                        "comment": "libc::MADV_DONTNEED"
+                    }
+                ]
+            },
+            {
+                "syscall": "futex",
+                "comment": "Locking the logger"
+            },
+            {
+                "syscall": "write",
+                "comment": "Logging"
+            },
+            {
+                "syscall": "clock_gettime",
+                "comment": "Used for logging. It's not called on some platforms, because of vdso optimisations."
+            },
+            {
+                "syscall": "sigaltstack",
+                "comment": "Removes the thread's signal stack when it ends"
+            },
+            {
+                "syscall": "rt_sigprocmask",
+                "comment": "Used by musl when the thread ends"
+            },
+            {
+                "syscall": "rt_sigreturn"
+            },
+            {
+                "syscall": "exit",
+                "comment": "The thread ends once every file is mapped"
+            },
+            {
+                "syscall": "exit_group",
+                "comment": "Used by the fatal signal handlers (vmm::signal_handler::exit_with_code) to terminate the process"
+            },
+            {
+                "syscall": "gettid",
+                "comment": "Rust std uses it during panic to print the thread id."
+            },
+            {
+                "syscall": "rt_sigaction",
+                "comment": "rt_sigaction is used by libc::abort during a panic to install the default handler for SIGABRT",
+                "args": [
+                    {
+                        "index": 0,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 6,
+                        "comment": "SIGABRT"
+                    }
+                ]
+            },
+            {
+                "syscall": "tkill",
+                "comment": "tkill is used by libc::abort during a panic to raise SIGABRT",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 6,
+                        "comment": "SIGABRT"
+                    }
+                ]
+            }
+        ]
     }
 }

@@ -43,6 +43,7 @@ pub fn get_empty_filters() -> BpfThreadMap {
     map.insert("api".to_string(), Arc::new(vec![]));
     map.insert("vcpu".to_string(), Arc::new(vec![]));
     map.insert("blk_worker".to_string(), Arc::new(vec![]));
+    map.insert("pmem_mapper".to_string(), Arc::new(vec![]));
     map
 }
 

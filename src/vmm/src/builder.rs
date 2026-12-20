@@ -248,7 +248,13 @@ pub fn build_microvm_for_boot(
         .pmem
         .configs
         .iter()
-        .map(|config| Pmem::new(kvm_vm.clone(), config.clone()))
+        .map(|config| {
+            Pmem::new(
+                kvm_vm.clone(),
+                config.clone(),
+                seccomp_filters.get("pmem_mapper").cloned(),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     // All memslots are registered by now, see `create_vcpus`.
@@ -601,9 +607,11 @@ pub fn build_microvm_from_snapshot(
     vm.set_uffd(uffd);
 
     let kvm_vm = Arc::new(vm);
-    let pmem_devices = microvm_state
-        .device_states
-        .restore_pmem_devices(&kvm_vm, kvm_vm.guest_memory())?;
+    let pmem_devices = microvm_state.device_states.restore_pmem_devices(
+        &kvm_vm,
+        kvm_vm.guest_memory(),
+        seccomp_filters.get("pmem_mapper").cloned(),
+    )?;
 
     // All memslots are registered by now, see `create_vcpus`.
     let mut vcpus = kvm_vm
@@ -1442,7 +1450,7 @@ pub(crate) mod tests {
         let devices = builder
             .configs
             .iter()
-            .map(|config| Pmem::new(kvm_vm.clone(), config.clone()).unwrap())
+            .map(|config| Pmem::new(kvm_vm.clone(), config.clone(), None).unwrap())
             .collect();
         attach_pmem_devices(
             &mut vmm.device_manager,
@@ -1750,7 +1758,7 @@ pub(crate) mod tests {
         let mut vmm = default_vmm();
         let mut cmdline = default_kernel_cmdline();
         // Not `insert_pmem_devices`, which backs each device with a file of its own.
-        let pmem = Pmem::new(vmm.vm.as_kvm().unwrap().clone(), config).unwrap();
+        let pmem = Pmem::new(vmm.vm.as_kvm().unwrap().clone(), config, None).unwrap();
         attach_pmem_devices(
             &mut vmm.device_manager,
             &vmm.vm,

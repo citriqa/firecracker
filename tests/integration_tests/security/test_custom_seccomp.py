@@ -71,7 +71,7 @@ def test_working_filter(uvm, seccompiler):
             "filter_action": "kill_process",
             "filter": [{"syscall": "clone"}, {"syscall": "execve"}],
         }
-        for thread in ["vmm", "api", "vcpu", "blk_worker"]
+        for thread in ["vmm", "api", "vcpu", "blk_worker", "pmem_mapper"]
     }
 
     bpf_path = seccompiler.compile(seccomp_filter)

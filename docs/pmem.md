@@ -187,6 +187,18 @@ of the [`ext2` crate](https://github.com/citriqa/crosvm-ext2):
 ]
 ```
 
+The files are mapped lazily: the region is registered with a userfaultfd when
+the device is created, and a thread of its own (seccomp category
+`pmem_mapper`) maps the files in the background while the microVM runs, and
+maps a file the guest accesses before it would be mapped at once. Once every
+file is mapped, the thread ends. The userfaultfd must see KVM's accesses to the
+region, which needs read and write access to `/dev/userfaultfd` (or, where that
+device does not exist, `CAP_SYS_PTRACE` or the `vm.unprivileged_userfaultfd`
+sysctl); without it, or without a `pmem_mapper` filter in a custom seccomp
+filter file, every file is mapped before the microVM runs. If a file cannot be
+mapped once the microVM runs (it was removed after the layout was built),
+Firecracker panics: the guest's access to it could never complete.
+
 The files are opened one by one as they are mapped and closed right after, so a
 directory may hold more files than the open-file limit allows. Each mapping is
 one memory mapping of the Firecracker process: a directory with more files than
