@@ -3,6 +3,7 @@
 
 pub mod device;
 pub mod event_handler;
+pub mod ext2_dir;
 pub mod metrics;
 pub mod persist;
 

@@ -1584,6 +1584,35 @@ definitions:
           Flag to map backing file in read-only mode.
       rate_limiter:
         $ref: "#/definitions/RateLimiter"
+      ext2:
+        $ref: "#/definitions/PmemExt2"
+
+  PmemExt2:
+    type: object
+    description:
+      Presents path_on_host, a directory, as an ext2 file system whose files are mapped
+      read-only from the host, instead of a file's contents. The file system is built when
+      the device is created, or read from a layout prebuilt with the mklayout tool of the
+      ext2 crate. The device must be read-only, and cannot be hot-plugged.
+    properties:
+      size_mib:
+        type: integer
+        description:
+          Size of the file system in MiB, a multiple of 16 below 4096. Required unless a
+          layout is given, which determines the size itself.
+      root_entries:
+        type: array
+        items:
+          type: string
+        description:
+          Names of the entries of the directory to include when the file system is built at
+          start; all of them if unset. Not allowed with a layout.
+      layout:
+        type: string
+        description:
+          Host path of a prebuilt layout of the directory, used instead of building the file
+          system at start. It is only valid while the files below path_on_host keep the
+          contents and sizes they had when it was built.
 
   EnclaveConfig:
     type: object

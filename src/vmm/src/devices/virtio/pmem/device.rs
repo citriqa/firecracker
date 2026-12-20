@@ -4,6 +4,7 @@
 use std::fs::OpenOptions;
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::sync::Arc;
 
 use kvm_bindings::{KVM_MEM_READONLY, kvm_userspace_memory_region};
@@ -16,6 +17,7 @@ use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::pmem::PMEM_QUEUE_SIZE;
+use crate::devices::virtio::pmem::ext2_dir::{self, Ext2DirError};
 use crate::devices::virtio::pmem::metrics::{METRICS, PmemMetrics};
 use crate::devices::virtio::queue::{
     DescriptorChain, InvalidAvailIdx, Queue, QueueConfig, QueueError,
@@ -24,7 +26,7 @@ use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::logger::{IncMetric, error, info, warn};
 use crate::rate_limiter::{BucketUpdate, RateLimiter, TokenType};
 use crate::utils::u64_to_usize;
-use crate::vmm_config::pmem::PmemConfig;
+use crate::vmm_config::pmem::{PmemConfig, PmemExt2Config};
 use crate::vstate::memory::{ByteValued, Bytes, GuestMemoryMmap};
 use crate::vstate::vm::{KvmVm, VmError};
 use crate::{align_up, impl_device_type};
@@ -41,6 +43,8 @@ pub enum PmemError {
     BackingFile(std::io::Error),
     /// Error backing file size is 0
     BackingFileZeroSize,
+    /// Error creating the ext2 file system: {0}
+    Ext2(#[from] Ext2DirError),
     /// Restored pmem size {0} does not match backing file mapping size {1}
     RestoredSizeMismatch(u64, u64),
     /// Error with EventFd: {0}
@@ -255,6 +259,18 @@ impl PmemMmap {
             mmap_len,
         })
     }
+
+    /// Maps the ext2 file system of the directory at `path` (see `ext2_dir`).
+    pub fn new_ext2(path: &str, config: &PmemExt2Config) -> Result<Self, PmemError> {
+        let (ptr, len) = ext2_dir::map_region(Path::new(path), config)?.into_raw();
+        let len = len as u64;
+        Ok(Self {
+            // The whole region is what a flush covers.
+            file_len: len,
+            mmap_ptr: ptr as u64,
+            mmap_len: len,
+        })
+    }
 }
 
 impl Drop for PmemMmap {
@@ -313,7 +329,10 @@ impl Pmem {
         acked_features: u64,
         config_space: Option<ConfigSpace>,
     ) -> Result<Self, PmemError> {
-        let mmap = PmemMmap::new(&config.path_on_host, config.read_only)?;
+        let mmap = match &config.ext2 {
+            Some(ext2) => PmemMmap::new_ext2(&config.path_on_host, ext2)?,
+            None => PmemMmap::new(&config.path_on_host, config.read_only)?,
+        };
 
         let guest_region = match config_space {
             Some(cs) => {
@@ -695,6 +714,27 @@ mod tests {
             ..Default::default()
         };
         Pmem::new(vm.clone(), config).unwrap();
+    }
+
+    #[test]
+    fn test_from_ext2_config() {
+        let kvm = Kvm::new(vec![]).unwrap();
+        let vm = Arc::new(KvmVm::new(kvm).unwrap());
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        std::fs::write(dir.as_path().join("file"), b"contents").unwrap();
+        let config = PmemConfig {
+            id: "store".into(),
+            path_on_host: dir.as_path().to_str().unwrap().to_string(),
+            read_only: true,
+            ext2: Some(PmemExt2Config {
+                size_mib: Some(32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pmem = Pmem::new(vm.clone(), config).unwrap();
+        assert_eq!(pmem.guest_region.config_space.size, 32 << 20);
+        assert_eq!(pmem.mmap.mmap_len, 32 << 20);
     }
 
     #[test]

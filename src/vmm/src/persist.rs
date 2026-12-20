@@ -782,6 +782,7 @@ mod tests {
             root_device: false,
             read_only: false,
             rate_limiter: None,
+            ext2: None,
         };
         insert_pmem_devices(
             &mut vmm,

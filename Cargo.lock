@@ -93,6 +93,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -543,6 +549,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "enumn"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f9ed6b3789237c8a0c1c505af1c7eb2c560df6186f01b098c3a1064ea532f38"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "env_filter"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -589,6 +606,19 @@ checksum = "13bdac971eb2efaceffca0976058ab80c715945cc565c8a4aa1ed3bb0dc8d0e4"
 dependencies = [
  "libc",
  "vmm-sys-util",
+]
+
+[[package]]
+name = "ext2"
+version = "0.1.0"
+source = "git+https://github.com/citriqa/crosvm-ext2?rev=5211edb8b357974d4a7edcabf00334fad62b7f48#5211edb8b357974d4a7edcabf00334fad62b7f48"
+dependencies = [
+ "anyhow",
+ "enumn",
+ "libc",
+ "log",
+ "uuid",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1744,6 +1774,7 @@ name = "vmm"
 version = "0.1.0"
 dependencies = [
  "acpi_tables",
+ "anyhow",
  "arrayvec",
  "aws-lc-rs",
  "base64",
@@ -1758,6 +1789,7 @@ dependencies = [
  "device_tree",
  "displaydoc",
  "event-manager",
+ "ext2",
  "gdbstub",
  "gdbstub_arch",
  "imago",

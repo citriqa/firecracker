@@ -155,6 +155,47 @@ curl --unix-socket $socket_location -i \
     }"
 ```
 
+## Ext2 file systems of host directories
+
+With the `ext2` option, `path_on_host` names a directory, and the device
+presents it to the guest as an ext2 file system whose file data is the host's
+files, mapped read-only into the device's memory: the guest reads them from the
+host's page cache, without a disk image. The device must be `read_only`, and
+cannot be hot-plugged.
+
+The file system's metadata is either built when the device is created, by
+walking the directory, or read from a layout prebuilt with the `mklayout` tool
+of the [`ext2` crate](https://github.com/citriqa/crosvm-ext2):
+
+- `size_mib` - size of the file system in MiB, a multiple of 16 below 4096;
+  required when the file system is built at start
+- `root_entries` - names of the entries of the directory to include when the
+  file system is built at start; all of them if unset
+- `layout` - host path of a prebuilt layout (the directory `mklayout` writes),
+  which determines the size and the entries itself. A layout is only valid while
+  the files below `path_on_host` keep the contents and sizes they had when it was
+  built.
+
+```json
+"pmem": [
+    {
+      "id": "store",
+      "path_on_host": "/srv/store",
+      "read_only": true,
+      "ext2": { "layout": "/srv/store-layout" }
+    }
+]
+```
+
+The files are opened one by one as they are mapped and closed right after, so a
+directory may hold more files than the open-file limit allows. Each mapping is
+one memory mapping of the Firecracker process: a directory with more files than
+`vm.max_map_count` allows (65530 by default) cannot be mapped.
+
+A microVM with an ext2 device built at start cannot be snapshotted: a restore
+would build the file system again, and its metadata could differ from what the
+guest has cached. A device with a prebuilt layout is restored from the layout.
+
 ## Security
 
 It is not recommended to use the same backing file for `virtio-pmem` across

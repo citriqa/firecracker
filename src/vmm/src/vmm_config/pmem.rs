@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::devices::virtio::pmem::device::PmemError;
+use crate::devices::virtio::pmem::ext2_dir;
 use crate::vmm_config::RateLimiterConfig;
 
 /// Errors associated wit the operations allowed on a pmem device
@@ -19,6 +20,16 @@ pub enum PmemConfigError {
     File(std::io::Error),
     /// Unable to patch the pmem device: {0} Please verify the request arguments.
     DeviceUpdate(crate::VmmError),
+    /// An ext2 pmem device must be read-only
+    Ext2NotReadOnly,
+    /// An ext2 pmem device built at start needs size_mib
+    Ext2MissingSize,
+    /// The ext2 size of {0} MiB is not a multiple of 16 MiB below 4 GiB
+    Ext2Size(u32),
+    /// size_mib and root_entries of an ext2 pmem device come from its layout
+    Ext2LayoutWithBuildOptions,
+    /// An ext2 pmem device cannot be hot-plugged
+    Ext2Hotplug,
 }
 
 /// Configuration for updating a pmem device at runtime.
@@ -48,6 +59,56 @@ pub struct PmemConfig {
     pub read_only: bool,
     /// Rate Limiter for flush operations.
     pub rate_limiter: Option<RateLimiterConfig>,
+    /// If set, `path_on_host` is a directory, which the device presents as an ext2 file system
+    /// whose files are mapped from the host, instead of a file's contents.
+    // Always serialized: the snapshot state's encoding (bitcode) cannot skip fields.
+    #[serde(default)]
+    pub ext2: Option<PmemExt2Config>,
+}
+
+/// An ext2 file system of a host directory (`PmemConfig::path_on_host`), either built when the
+/// device is created or read from a layout prebuilt with the `mklayout` tool of the `ext2` crate.
+/// Such a device is read-only.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PmemExt2Config {
+    /// Size of the file system in MiB, a multiple of 16 MiB (one block group), when it is built
+    /// at start; a layout determines the size itself.
+    pub size_mib: Option<u32>,
+    /// Names of the entries of the directory to include, when the file system is built at start;
+    /// all of them if unset. A layout determines its entries itself.
+    pub root_entries: Option<Vec<String>>,
+    /// Host path of a prebuilt layout of the directory (the directory `mklayout` writes), to use
+    /// instead of building the file system at start. It is only valid while the files below
+    /// `path_on_host` keep the contents and sizes they had when it was built.
+    pub layout: Option<String>,
+}
+
+impl PmemExt2Config {
+    /// Checks the options against each other and against the device's `read_only`.
+    pub fn validate(&self, read_only: bool) -> Result<(), PmemConfigError> {
+        // Its files are mapped read-only from the host, and its metadata is not written back.
+        if !read_only {
+            return Err(PmemConfigError::Ext2NotReadOnly);
+        }
+        if self.layout.is_some() {
+            if self.size_mib.is_some() || self.root_entries.is_some() {
+                return Err(PmemConfigError::Ext2LayoutWithBuildOptions);
+            }
+            return Ok(());
+        }
+        let size_mib = self.size_mib.ok_or(PmemConfigError::Ext2MissingSize)?;
+        // The ext2 crate takes the size as a u32 in bytes, and would round it down to whole block
+        // groups.
+        let group_mib = ext2_dir::BLOCK_GROUP_SIZE >> 20;
+        if size_mib == 0
+            || size_mib % group_mib != 0
+            || u64::from(size_mib) << 20 > u64::from(u32::MAX)
+        {
+            return Err(PmemConfigError::Ext2Size(size_mib));
+        }
+        Ok(())
+    }
 }
 
 /// Wrapper for the collection that holds all the Pmem device configs.
@@ -71,6 +132,9 @@ impl PmemBuilder {
     ) -> Result<(), PmemConfigError> {
         if config.root_device && has_block_root {
             return Err(PmemConfigError::AddingSecondRootDevice);
+        }
+        if let Some(ext2) = &config.ext2 {
+            ext2.validate(config.read_only)?;
         }
         let position = self.configs.iter().position(|c| c.id == config.id);
         if let Some(index) = position {
@@ -148,6 +212,63 @@ mod tests {
         assert!(matches!(
             builder.build(config, true).unwrap_err(),
             PmemConfigError::AddingSecondRootDevice,
+        ));
+    }
+
+    #[test]
+    fn test_pmem_builder_build_ext2() {
+        let config = |read_only, ext2| PmemConfig {
+            id: "store".into(),
+            path_on_host: "/dummy".into(),
+            read_only,
+            ext2: Some(ext2),
+            ..Default::default()
+        };
+        let built = |size_mib| PmemExt2Config {
+            size_mib,
+            ..Default::default()
+        };
+        let layout = PmemExt2Config {
+            layout: Some("/dummy-layout".into()),
+            ..Default::default()
+        };
+        let mut builder = PmemBuilder::default();
+
+        builder.build(config(true, built(Some(32))), false).unwrap();
+        builder.build(config(true, layout.clone()), false).unwrap();
+        assert!(matches!(
+            builder
+                .build(config(false, layout.clone()), false)
+                .unwrap_err(),
+            PmemConfigError::Ext2NotReadOnly,
+        ));
+        assert!(matches!(
+            builder.build(config(true, built(None)), false).unwrap_err(),
+            PmemConfigError::Ext2MissingSize,
+        ));
+        for size_mib in [0, 24, 4096] {
+            assert!(matches!(
+                builder.build(config(true, built(Some(size_mib))), false).unwrap_err(),
+                PmemConfigError::Ext2Size(s) if s == size_mib,
+            ));
+        }
+        builder
+            .build(config(true, built(Some(4080))), false)
+            .unwrap();
+        assert!(matches!(
+            builder
+                .build(
+                    config(
+                        true,
+                        PmemExt2Config {
+                            root_entries: Some(vec!["a".into()]),
+                            ..layout
+                        }
+                    ),
+                    false
+                )
+                .unwrap_err(),
+            PmemConfigError::Ext2LayoutWithBuildOptions,
         ));
     }
 }

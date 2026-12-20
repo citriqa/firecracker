@@ -1734,6 +1734,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_no_snapshot_with_ext2_pmem_built_at_start() {
+        let mut event_manager = EventManager::new().expect("Unable to create EventManager");
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let config = PmemConfig {
+            id: "store".into(),
+            path_on_host: dir.as_path().to_str().unwrap().to_string(),
+            read_only: true,
+            ext2: Some(crate::vmm_config::pmem::PmemExt2Config {
+                size_mib: Some(16),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut vmm = default_vmm();
+        let mut cmdline = default_kernel_cmdline();
+        // Not `insert_pmem_devices`, which backs each device with a file of its own.
+        let pmem = Pmem::new(vmm.vm.as_kvm().unwrap().clone(), config).unwrap();
+        attach_pmem_devices(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            &mut cmdline,
+            vec![pmem],
+            &mut event_manager,
+        )
+        .unwrap();
+        let err = vmm
+            .can_snapshot(crate::vmm_config::snapshot::SnapshotType::Full)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ext2 pmem built at start(id: store)"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn test_attach_boot_timer_device() {
         let mut vmm = default_vmm();
         let request_ts = TimestampUs::default();

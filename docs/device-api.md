@@ -182,6 +182,10 @@ specification:
 |                           | root_device              |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 |                           | read_only                |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 |                           | rate_limiter             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+|                           | ext2                     |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+| `PmemExt2`                | size_mib                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+|                           | root_entries             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+|                           | layout                   |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 | `PmemOverride`            | id                       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 |                           | path_on_host             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 | `PartialPmem`             | id                       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |

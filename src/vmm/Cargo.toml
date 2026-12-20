@@ -17,6 +17,7 @@ fuzzing = []
 [dependencies]
 
 acpi_tables = { path = "../acpi-tables" }
+anyhow = "1.0.100"
 arrayvec = { version = "0.7.6" }
 aws-lc-rs = "1.17.0"
 base64 = "0.23.0"
@@ -32,6 +33,7 @@ derive_more = { version = "2.1.1", default-features = false, features = [
 ] }
 displaydoc = "0.2.6"
 event-manager = "0.4.2"
+ext2 = { git = "https://github.com/citriqa/crosvm-ext2", rev = "5211edb8b357974d4a7edcabf00334fad62b7f48" }
 gdbstub = { version = "0.7.10", optional = true }
 gdbstub_arch = { version = "0.3.3", optional = true }
 imago = { version = "0.2.6", default-features = false, features = ["sync"] }

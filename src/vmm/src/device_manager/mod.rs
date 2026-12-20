@@ -674,6 +674,12 @@ impl DeviceManager {
         if config.root_device {
             return Err(PmemConfigError::AddingSecondRootDevice.into());
         }
+        // Building or mapping an ext2 file system reads directories, stats files and reads
+        // their extended attributes, which the VMM thread's seccomp filter does not allow once
+        // the microVM runs.
+        if config.ext2.is_some() {
+            return Err(PmemConfigError::Ext2Hotplug.into());
+        }
 
         let pmem = Pmem::new(vm.clone(), config).map_err(PmemConfigError::from)?;
         Ok(Arc::new(Mutex::new(pmem)))

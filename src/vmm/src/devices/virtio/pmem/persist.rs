@@ -139,6 +139,63 @@ mod tests {
     }
 
     #[test]
+    fn test_persistence_ext2_layout() {
+        use vmm_sys_util::tempdir::TempDir;
+
+        use crate::devices::virtio::pmem::ext2_dir;
+        use crate::vmm_config::pmem::PmemExt2Config;
+
+        let src = TempDir::new().unwrap();
+        std::fs::write(src.as_path().join("file"), b"contents").unwrap();
+        let layout = TempDir::new().unwrap();
+        ext2::Builder {
+            blocks_per_group: ext2_dir::BLOCKS_PER_GROUP,
+            inodes_per_group: ext2_dir::INODES_PER_GROUP,
+            size: ext2_dir::BLOCK_GROUP_SIZE,
+            root_dir: Some(src.as_path().to_path_buf()),
+            ..Default::default()
+        }
+        .allocate_memory()
+        .unwrap()
+        .build()
+        .unwrap()
+        .write_layout(layout.as_path())
+        .unwrap();
+        let config = PmemConfig {
+            id: "store".into(),
+            path_on_host: src.as_path().to_str().unwrap().to_string(),
+            read_only: true,
+            ext2: Some(PmemExt2Config {
+                layout: Some(layout.as_path().to_str().unwrap().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let guest_mem = default_mem();
+        let vm = Arc::new(setup_vm());
+        let pmem = Pmem::new(vm.clone(), config).unwrap();
+
+        let pmem_state = pmem.save();
+        let serialized_data = bitcode::serialize(&pmem_state).unwrap();
+        drop(pmem);
+
+        let restored_state: PmemState = bitcode::deserialize(&serialized_data).unwrap();
+        let restored_pmem = Pmem::restore(
+            PmemConstructorArgs {
+                mem: &guest_mem,
+                vm: vm.clone(),
+            },
+            &restored_state,
+        )
+        .unwrap();
+        assert_eq!(restored_pmem.config, pmem_state.config);
+        assert_eq!(
+            restored_pmem.guest_region.config_space.size,
+            u64::from(ext2_dir::BLOCK_GROUP_SIZE)
+        );
+    }
+
+    #[test]
     fn test_restore_rejects_mismatched_config_space_size() {
         let dummy_file = TempFile::new().unwrap();
         dummy_file.as_file().set_len(0x20_0000).unwrap();

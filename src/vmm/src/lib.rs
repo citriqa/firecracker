@@ -486,6 +486,15 @@ impl Vmm {
                 {
                     tuples.push(("vhost-user-block", b.id().to_owned()));
                 }
+                // A restore would build the file system again, with another UUID and with the
+                // times and listing order the host has then: its metadata could differ from what
+                // the guest has cached. A prebuilt layout gives the same region every time.
+                if let VirtioDeviceType::Pmem = device_type
+                    && let Some(p) = device.as_any().downcast_ref::<Pmem>()
+                    && p.config.ext2.as_ref().is_some_and(|e| e.layout.is_none())
+                {
+                    tuples.push(("ext2 pmem built at start", p.config.id.clone()));
+                }
             });
         if let Some(pci_devices) = self.device_manager.pci_devices() {
             for device in pci_devices.vfio_devices.iter() {

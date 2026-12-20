@@ -69,6 +69,8 @@ pub(crate) fn parse_patch_pmem(
 
 #[cfg(test)]
 mod tests {
+    use vmm::vmm_config::pmem::PmemExt2Config;
+
     use super::*;
     use crate::api_server::parsed_request::tests::vmm_action_from_request;
 
@@ -101,8 +103,41 @@ mod tests {
             root_device: true,
             read_only: true,
             rate_limiter: Some(Default::default()),
+            ext2: None,
         };
         assert_eq!(r, VmmAction::InsertPmemDevice(expected_config));
+
+        let body = r#"{
+            "id": "store",
+            "path_on_host": "/srv/store",
+            "read_only": true,
+            "ext2": {
+                "size_mib": 32,
+                "root_entries": ["a", "b"]
+            }
+        }"#;
+        let r = vmm_action_from_request(parse_put_pmem(&Body::new(body), Some("store")).unwrap());
+        let expected_config = PmemConfig {
+            id: "store".to_string(),
+            path_on_host: "/srv/store".to_string(),
+            read_only: true,
+            ext2: Some(PmemExt2Config {
+                size_mib: Some(32),
+                root_entries: Some(vec!["a".to_string(), "b".to_string()]),
+                layout: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(r, VmmAction::InsertPmemDevice(expected_config));
+
+        // Unknown ext2 options are rejected.
+        let body = r#"{
+            "id": "store",
+            "path_on_host": "/srv/store",
+            "read_only": true,
+            "ext2": { "layout": "/srv/layout", "uuid": "x" }
+        }"#;
+        parse_put_pmem(&Body::new(body), Some("store")).unwrap_err();
     }
 
     #[test]
