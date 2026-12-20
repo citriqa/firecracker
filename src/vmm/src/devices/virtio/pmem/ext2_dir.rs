@@ -181,11 +181,11 @@ fn register_userfaultfd(region: &Ext2Region) -> Result<Uffd, userfaultfd::Error>
     Ok(uffd)
 }
 
-/// The thread that maps the files of a region registered with a userfaultfd, in the order of the
-/// layout, and maps the file a fault is on before the next. A fault in free space gets the zero
-/// page. Once every file is mapped, the thread closes the userfaultfd, which releases what is
-/// left registered (the free space, which then faults as ordinary memory) and lets the faults
-/// that came meanwhile retry, and ends.
+/// The thread that maps the files of a region registered with a userfaultfd, the metadata first
+/// (`LazyFiles::run`), and maps the file a fault is on before the next. A fault in free space
+/// gets the zero page. Once every file is mapped, the thread closes the userfaultfd, which
+/// releases what is left registered (the free space, which then faults as ordinary memory) and
+/// lets the faults that came meanwhile retry, and ends.
 ///
 /// Dropping the handle stops the thread and waits for it: the region must stay mapped until then.
 #[derive(Debug)]
@@ -236,8 +236,6 @@ struct LazyFiles {
     region: RegionRange,
     layout: Layout,
     files: OpenFiles,
-    /// Indices of the layout's mappings, by their offset in the region.
-    by_offset: Vec<usize>,
     /// Whether each mapping of the layout is mapped.
     mapped: Vec<bool>,
     id: String,
@@ -253,15 +251,12 @@ impl LazyFiles {
         id: String,
         stop: Arc<AtomicBool>,
     ) -> Self {
-        let mut by_offset: Vec<usize> = (0..layout.mappings.len()).collect();
-        by_offset.sort_unstable_by_key(|&i| layout.mappings[i].mem_offset);
         let mapped = vec![false; layout.mappings.len()];
         Self {
             uffd,
             region,
             layout,
             files,
-            by_offset,
             mapped,
             id,
             stop,
@@ -273,7 +268,15 @@ impl LazyFiles {
     fn run(&mut self) {
         let start = std::time::Instant::now();
         let mut faults = 0;
-        for i in 0..self.layout.mappings.len() {
+        // The metadata first, which mounting and looking files up need before any file's data,
+        // then the files, each in region order.
+        let is_metadata = |m: &ext2::LayoutMapping| m.source == LayoutSource::Metadata;
+        let metadata = self.layout.mappings.iter().enumerate();
+        let metadata = metadata.filter(|(_, m)| is_metadata(m)).map(|(i, _)| i);
+        let files = self.layout.mappings.iter().enumerate();
+        let files = files.filter(|(_, m)| !is_metadata(m)).map(|(i, _)| i);
+        let order: Vec<usize> = metadata.chain(files).collect();
+        for i in order {
             faults += self.serve_faults();
             if self.stop.load(Ordering::Relaxed) {
                 return;
@@ -315,13 +318,14 @@ impl LazyFiles {
         }
     }
 
-    /// The mapping whose pages contain `offset`, if one does.
+    /// The mapping whose pages contain `offset`, if one does. The layout has them in region order.
     fn containing(&self, offset: usize) -> Option<usize> {
         let page = host_page_size();
         let i = self
-            .by_offset
-            .partition_point(|&i| u64_to_usize(self.layout.mappings[i].mem_offset) <= offset);
-        let i = *self.by_offset.get(i.checked_sub(1)?)?;
+            .layout
+            .mappings
+            .partition_point(|m| u64_to_usize(m.mem_offset) <= offset)
+            .checked_sub(1)?;
         let m = &self.layout.mappings[i];
         let end = u64_to_usize(m.mem_offset + m.length).next_multiple_of(page);
         (offset < end).then_some(i)
@@ -463,7 +467,8 @@ fn check_aligned(size: u32) -> Result<(), Ext2DirError> {
 }
 
 /// The files a layout maps, opened as their mappings come: a file larger than 12 blocks has
-/// several mappings one after another, and is opened once for them.
+/// several mappings one after another (only metadata, its indirect blocks, between them), and is
+/// opened once for them.
 struct OpenFiles {
     /// The directory the layout's paths are relative to, for messages.
     root: PathBuf,
@@ -523,10 +528,12 @@ impl OpenFiles {
 }
 
 /// Checks that every mapping of `layout` is a page-aligned range of a region of `len` bytes, from
-/// a page-aligned offset of its source, and that the mappings do not overlap.
+/// a page-aligned offset of its source, and that no two mappings share a page. A layout has its
+/// mappings in region order, so one pass checks that each starts after the page the previous
+/// ended in.
 fn check_mappings(layout: &Layout, len: usize) -> Result<(), Ext2DirError> {
     let page = host_page_size() as u64;
-    let mut ranges = Vec::with_capacity(layout.mappings.len());
+    let mut previous_end = 0;
     for m in &layout.mappings {
         let bad = || Ext2DirError::BadMapping(m.mem_offset, m.length);
         let end = m.mem_offset.checked_add(m.length).ok_or_else(bad)?;
@@ -535,14 +542,11 @@ fn check_mappings(layout: &Layout, len: usize) -> Result<(), Ext2DirError> {
             || !m.mem_offset.is_multiple_of(page)
             || !m.file_offset.is_multiple_of(page)
             || libc::off_t::try_from(m.file_offset).is_err()
+            || m.mem_offset < previous_end
         {
             return Err(bad());
         }
-        ranges.push((m.mem_offset, end.next_multiple_of(page)));
-    }
-    ranges.sort_unstable();
-    if let Some(w) = ranges.windows(2).find(|w| w[0].1 > w[1].0) {
-        return Err(Ext2DirError::BadMapping(w[1].0, w[1].1 - w[1].0));
+        previous_end = end.next_multiple_of(page);
     }
     Ok(())
 }
@@ -792,6 +796,37 @@ mod tests {
             map_region(src.as_path(), &config, None).unwrap_err(),
             Ext2DirError::Open(path, _) if path.ends_with("a/small")
         ));
+    }
+
+    /// A layout of metadata mappings at `(mem_offset, length)`, in this order in its file.
+    fn metadata_layout(mappings: &[(u64, u64)]) -> Layout {
+        let mut bytes = b"cvext2l1".to_vec();
+        bytes.extend_from_slice(&(16u32 << 20).to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(mappings.len()).unwrap().to_le_bytes());
+        for &(mem_offset, length) in mappings {
+            for field in [mem_offset, 0, length] {
+                bytes.extend_from_slice(&field.to_le_bytes());
+            }
+            // An empty path: metadata.
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        Layout::read(&bytes[..]).unwrap()
+    }
+
+    #[test]
+    fn test_check_mappings_overlap() {
+        let page = host_page_size() as u64;
+        let len = 16 << 20;
+        // Mappings in pages of their own pass, whichever order the file has them in.
+        let apart = [(0, 100), (page, page)];
+        check_mappings(&metadata_layout(&apart), len).unwrap();
+        // The first one's second page is the second one's first.
+        for overlapping in [[(0, page + 1), (page, 1)], [(page, 1), (0, page + 1)]] {
+            assert!(matches!(
+                check_mappings(&metadata_layout(&overlapping), len),
+                Err(Ext2DirError::BadMapping(offset, 1)) if offset == page
+            ));
+        }
     }
 
     #[test]
