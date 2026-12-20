@@ -97,6 +97,12 @@ impl KvmVm {
         })
     }
 
+    /// Setup once the guest memory is registered: none, the GIC follows the vCPUs
+    /// (`arch_post_create_vcpus`).
+    pub fn arch_post_register_memory(&self) -> Result<(), KvmVmError> {
+        Ok(())
+    }
+
     /// Pre-vCPU creation setup.
     pub fn arch_pre_create_vcpus(&self, _: u8) -> Result<(), KvmVmError> {
         Ok(())

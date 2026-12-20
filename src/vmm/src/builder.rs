@@ -246,6 +246,10 @@ pub fn build_microvm_for_boot(
         None
     };
 
+    // As soon as the guest memory is registered: the SRCU grace period the irqchip starts then
+    // ends while the pmem devices are set up, see `create_vcpus`.
+    vm.arch_post_register_memory().map_err(VmError::Arch)?;
+
     let kvm_vm = Arc::new(vm);
     let vm = Vm::Kvm(kvm_vm.clone());
 
@@ -613,6 +617,9 @@ pub fn build_microvm_from_snapshot(
     vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
         .map_err(StartMicrovmError::KvmVm)?;
     vm.set_uffd(uffd);
+    // As soon as the guest memory is registered, see `build_microvm_for_boot`.
+    vm.arch_post_register_memory()
+        .map_err(|e| StartMicrovmError::KvmVm(VmError::Arch(e)))?;
 
     let kvm_vm = Arc::new(vm);
     let pmem_devices = microvm_state.device_states.restore_pmem_devices(

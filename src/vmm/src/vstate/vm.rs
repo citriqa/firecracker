@@ -233,12 +233,16 @@ impl KvmVm {
     ///
     /// Each vCPU gets a clone of the `vcpus_exit_evt` EventFd stored on this KvmVm.
     ///
-    /// This also creates the irqchip, which KVM registers on its io bus. Since Linux 6.18 (commit
-    /// 7d9a0273c459, "KVM: Avoid synchronize_srcu() in kvm_io_bus_register_dev()") that
-    /// registration starts an SRCU grace period, and a memslot update issued right after it waits
-    /// for the grace period to end (tens of ms), so register every memslot before calling this.
-    /// Intel hosts still wait once: KVM adds its own APIC access page memslot while creating the
-    /// first vCPU.
+    /// This also creates the irqchip (the GIC on aarch64), unless `arch_post_register_memory` has
+    /// (x86_64). KVM registers the irqchip on its io bus. Since Linux 6.18 (commit 7d9a0273c459,
+    /// "KVM: Avoid synchronize_srcu() in kvm_io_bus_register_dev()") that registration starts an
+    /// SRCU grace period, which takes a few ticks (20-30 ms at HZ=100, 1-3 ms at HZ=1000), and a
+    /// memslot update issued after it waits for the grace period to end. Intel hosts make one while
+    /// creating the first vCPU: KVM adds its own APIC access page memslot. So on x86_64,
+    /// `arch_post_register_memory` creates the irqchip as soon as the guest memory is registered,
+    /// and the grace period runs while the rest is set up; the memslots of pmem devices, which
+    /// come after it, wait only for what is left of it. On aarch64, where the GIC follows the
+    /// vCPUs, register every memslot before calling this.
     pub fn create_vcpus(&self, vcpu_count: u8) -> Result<Vec<Vcpu>, VmError> {
         self.arch_pre_create_vcpus(vcpu_count)?;
 
@@ -1258,6 +1262,18 @@ pub(crate) mod tests {
         let vcpu_vec = vm.create_vcpus(vcpu_count).unwrap();
 
         assert_eq!(vcpu_vec.len(), vcpu_count as usize);
+    }
+
+    #[test]
+    fn test_create_vcpus_after_post_register_memory() {
+        // The builder's order: the irqchip of x86_64, which KVM creates once, comes with the guest
+        // memory, and creating the vCPUs does not create it again.
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        vm.arch_post_register_memory().unwrap();
+
+        let vcpu_vec = vm.create_vcpus(2).unwrap();
+
+        assert_eq!(vcpu_vec.len(), 2);
     }
 
     fn enable_irqchip(vm: &KvmVm) {

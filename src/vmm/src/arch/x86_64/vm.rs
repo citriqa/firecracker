@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
@@ -92,6 +93,8 @@ pub struct KvmVm {
     pub pio_bus: Arc<Bus>,
     /// Guest clocks to restore again on the next resume, see `KvmVm::defer_clock_restore`.
     deferred_clocks: Mutex<Option<DeferredClocks>>,
+    /// Whether `setup_irqchip` has created the irqchip: KVM allows it once. It guards no data.
+    irqchip_created: AtomicBool,
 }
 
 impl KvmVm {
@@ -139,6 +142,7 @@ impl KvmVm {
             xsave2_size,
             pio_bus,
             deferred_clocks: Mutex::new(None),
+            irqchip_created: AtomicBool::new(false),
         })
     }
 
@@ -186,9 +190,19 @@ impl KvmVm {
         .map_err(KvmVmError::FilterAmdPmuMsrs)
     }
 
+    /// Setup once the guest memory is registered: creates the irqchip, as early as the memslots
+    /// allow (see `KvmVm::create_vcpus`).
+    pub fn arch_post_register_memory(&self) -> Result<(), KvmVmError> {
+        self.setup_irqchip()
+    }
+
     /// Pre-vCPU creation setup.
     pub fn arch_pre_create_vcpus(&self, _: u8) -> Result<(), KvmVmError> {
-        // For x86_64 we need to create the interrupt controller before calling `KVM_CREATE_VCPUS`
+        // For x86_64 we need to create the interrupt controller before calling `KVM_CREATE_VCPUS`,
+        // unless `arch_post_register_memory` has.
+        if self.irqchip_created.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         self.setup_irqchip()
     }
 
@@ -326,7 +340,9 @@ impl KvmVm {
         };
         self.fd()
             .create_pit2(pit_config)
-            .map_err(KvmVmError::VmSetIrqChip)
+            .map_err(KvmVmError::VmSetIrqChip)?;
+        self.irqchip_created.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Saves and returns the KVM VM state.
