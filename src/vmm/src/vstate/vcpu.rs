@@ -471,7 +471,7 @@ fn handle_kvm_exit(
                 if let Some(mmio_bus) = &peripherals.mmio_bus {
                     let _metric = METRICS.vcpu.exit_mmio_write_agg.record_latency_metrics();
                     if let Err(err) = mmio_bus.write(addr, data) {
-                        warn!("Invalid MMIO read @ {addr:#x}:{:#x}: {err}", data.len());
+                        warn!("Invalid MMIO write @ {addr:#x}:{:#x}: {err}", data.len());
                     }
                     METRICS.vcpu.exit_mmio_write.inc();
                 }
