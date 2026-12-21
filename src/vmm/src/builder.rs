@@ -35,7 +35,7 @@ use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
-use crate::devices::virtio::pmem::device::Pmem;
+use crate::devices::virtio::pmem::device::{Pmem, PmemReserved};
 use crate::devices::virtio::pmem::ext2_dir::{Ext2Mapper, Ext2MapperStart};
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
@@ -255,19 +255,23 @@ pub fn build_microvm_for_boot(
         .configs
         .iter()
         .map(|config| {
-            Pmem::new(
+            Pmem::reserve(
                 kvm_vm.clone(),
                 config.clone(),
                 seccomp_filters.get("pmem_mapper").cloned(),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mapper_starts = ext2_mapper_starts(&pmem_devices);
 
     // Once every memslot is registered: the SRCU grace period the irqchip starts then ends while
-    // the kernel and the initrd are loaded, before the first vCPU adds a memslot of KVM's own
-    // (see `create_vcpus`).
+    // the pmem devices map their files and the kernel and the initrd are loaded, before the first
+    // vCPU adds a memslot of KVM's own (see `create_vcpus`).
     kvm_vm.arch_post_register_memory().map_err(VmError::Arch)?;
+    let pmem_devices = pmem_devices
+        .into_iter()
+        .map(PmemReserved::map_files)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mapper_starts = ext2_mapper_starts(&pmem_devices);
     let guest_memory = kvm_vm.guest_memory();
     let entry_point = load_kernel(&boot_config.kernel_file, guest_memory)?;
     let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;

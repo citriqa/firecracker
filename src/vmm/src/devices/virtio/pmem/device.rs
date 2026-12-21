@@ -17,7 +17,9 @@ use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::pmem::PMEM_QUEUE_SIZE;
-use crate::devices::virtio::pmem::ext2_dir::{self, Ext2DirError, Ext2Mapper, LazyMapping};
+use crate::devices::virtio::pmem::ext2_dir::{
+    self, Ext2DirError, Ext2Files, Ext2Mapper, LazyMapping,
+};
 use crate::devices::virtio::pmem::metrics::{METRICS, PmemMetrics};
 use crate::devices::virtio::queue::{
     DescriptorChain, InvalidAvailIdx, Queue, QueueConfig, QueueError,
@@ -265,38 +267,23 @@ impl PmemMmap {
         })
     }
 
-    /// Maps the ext2 file system of the directory at `path` (see `ext2_dir`): with
-    /// `mapper_filter`, the seccomp filter of the thread that maps its files lazily, if a
-    /// userfaultfd can serve the region; otherwise all at once.
-    pub fn new_ext2(
-        id: &str,
+    /// Reserves the region of the ext2 file system of the directory at `path` (see `ext2_dir`),
+    /// and returns it with its files still to map (`PmemReserved::map_files`).
+    pub fn reserve_ext2(
         path: &str,
         config: &PmemExt2Config,
-        mapper_filter: Option<Arc<BpfProgram>>,
-    ) -> Result<Self, PmemError> {
-        let lazy = match mapper_filter {
-            Some(seccomp_filter) => Some(LazyMapping {
-                id: id.to_string(),
-                seccomp_filter,
-            }),
-            None => {
-                warn!(
-                    "pmem {id}: no seccomp filter for the pmem_mapper thread; mapping every file \
-                     before the microVM runs"
-                );
-                None
-            }
-        };
-        let (region, ext2_mapper) = ext2_dir::map_region(Path::new(path), config, lazy)?;
+    ) -> Result<(Self, Ext2Files), PmemError> {
+        let (region, files) = ext2_dir::reserve_region(Path::new(path), config)?;
         let (ptr, len) = region.into_raw();
         let len = len as u64;
-        Ok(Self {
+        let mmap = Self {
             // The whole region is what a flush covers.
             file_len: len,
             mmap_ptr: ptr as u64,
             mmap_len: len,
-            ext2_mapper,
-        })
+            ext2_mapper: None,
+        };
+        Ok((mmap, files))
     }
 }
 
@@ -312,6 +299,49 @@ impl Drop for PmemMmap {
                 u64_to_usize(self.mmap_len),
             );
         }
+    }
+}
+
+/// A pmem device whose region is registered with KVM, but whose ext2 files are still to map
+/// (`map_files`): reading an ext2 layout then waits for nothing, while registering a memslot may
+/// wait for an SRCU grace period (see `KvmVm::create_vcpus`).
+#[derive(Debug)]
+pub struct PmemReserved {
+    pmem: Pmem,
+    ext2_files: Option<Ext2Files>,
+    mapper_filter: Option<Arc<BpfProgram>>,
+}
+
+impl PmemReserved {
+    /// Maps the files of an ext2 device: with the seccomp filter of the thread that maps them
+    /// lazily, if a userfaultfd can serve the region; otherwise all at once.
+    pub fn map_files(self) -> Result<Pmem, PmemError> {
+        let Self {
+            mut pmem,
+            ext2_files,
+            mapper_filter,
+        } = self;
+        let Some(files) = ext2_files else {
+            return Ok(pmem);
+        };
+        let id = &pmem.config.id;
+        let lazy = match mapper_filter {
+            Some(seccomp_filter) => Some(LazyMapping {
+                id: id.clone(),
+                seccomp_filter,
+            }),
+            None => {
+                warn!(
+                    "pmem {id}: no seccomp filter for the pmem_mapper thread; mapping every file \
+                     before the microVM runs"
+                );
+                None
+            }
+        };
+        // SAFETY: `pmem.mmap` keeps the region mapped until it is dropped, and drops the mapper
+        // before it unmaps the region.
+        pmem.mmap.ext2_mapper = unsafe { files.map(lazy) }?;
+        Ok(pmem)
     }
 }
 
@@ -346,13 +376,23 @@ impl Pmem {
 
     /// Create a new Pmem device with a backing file at `disk_image_path` path. `mapper_filter` is
     /// the seccomp filter of the thread that maps an ext2 device's files lazily (see
-    /// `PmemMmap::new_ext2`).
+    /// `PmemReserved::map_files`).
     pub fn new(
         vm: Arc<KvmVm>,
         config: PmemConfig,
         mapper_filter: Option<Arc<BpfProgram>>,
     ) -> Result<Self, PmemError> {
-        Self::new_with_queues(
+        Self::reserve(vm, config, mapper_filter)?.map_files()
+    }
+
+    /// Creates a new Pmem device as `new` does, with an ext2 device's files still to map
+    /// (`PmemReserved::map_files`), after its region is registered with KVM.
+    pub fn reserve(
+        vm: Arc<KvmVm>,
+        config: PmemConfig,
+        mapper_filter: Option<Arc<BpfProgram>>,
+    ) -> Result<PmemReserved, PmemError> {
+        Self::reserve_with_queues(
             vm,
             config,
             vec![Queue::new(PMEM_QUEUE_SIZE)],
@@ -372,11 +412,33 @@ impl Pmem {
         config_space: Option<ConfigSpace>,
         mapper_filter: Option<Arc<BpfProgram>>,
     ) -> Result<Self, PmemError> {
-        let mmap = match &config.ext2 {
+        Self::reserve_with_queues(
+            vm,
+            config,
+            queues,
+            acked_features,
+            config_space,
+            mapper_filter,
+        )?
+        .map_files()
+    }
+
+    /// Creates a new Pmem device as `new_with_queues` does, with an ext2 device's files still to
+    /// map (`PmemReserved::map_files`), after its region is registered with KVM.
+    pub fn reserve_with_queues(
+        vm: Arc<KvmVm>,
+        config: PmemConfig,
+        queues: Vec<Queue>,
+        acked_features: u64,
+        config_space: Option<ConfigSpace>,
+        mapper_filter: Option<Arc<BpfProgram>>,
+    ) -> Result<PmemReserved, PmemError> {
+        let (mmap, ext2_files) = match &config.ext2 {
             Some(ext2) => {
-                PmemMmap::new_ext2(&config.id, &config.path_on_host, ext2, mapper_filter)?
+                let (mmap, files) = PmemMmap::reserve_ext2(&config.path_on_host, ext2)?;
+                (mmap, Some(files))
             }
-            None => PmemMmap::new(&config.path_on_host, config.read_only)?,
+            None => (PmemMmap::new(&config.path_on_host, config.read_only)?, None),
         };
 
         let guest_region = match config_space {
@@ -409,7 +471,7 @@ impl Pmem {
             .map(RateLimiter::from)
             .unwrap_or_default();
 
-        Ok(Self {
+        let pmem = Self {
             avail_features: 1u64 << VIRTIO_F_VERSION_1,
             acked_features,
             activate_event: EventFd::new(libc::EFD_NONBLOCK).map_err(PmemError::EventFd)?,
@@ -422,6 +484,11 @@ impl Pmem {
             config,
             mmap,
             kvm_mem_slot,
+        };
+        Ok(PmemReserved {
+            pmem,
+            ext2_files,
+            mapper_filter,
         })
     }
 
