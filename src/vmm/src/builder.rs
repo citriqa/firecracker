@@ -630,17 +630,23 @@ pub fn build_microvm_from_snapshot(
     vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
         .map_err(StartMicrovmError::KvmVm)?;
     vm.set_uffd(uffd);
-    // As soon as the guest memory is registered: the grace period the irqchip starts then runs
-    // while the pmem devices read their layouts, see `create_vcpus`.
-    vm.arch_post_register_memory()
-        .map_err(|e| StartMicrovmError::KvmVm(VmError::Arch(e)))?;
 
     let kvm_vm = Arc::new(vm);
-    let pmem_devices = microvm_state.device_states.restore_pmem_devices(
+    let pmem_devices = microvm_state.device_states.reserve_pmem_devices(
         &kvm_vm,
         kvm_vm.guest_memory(),
         seccomp_filters.get("pmem_mapper").cloned(),
     )?;
+    // Once every memslot is registered: the grace period the irqchip starts then runs while the
+    // pmem devices read their layouts and map their files, see `create_vcpus`.
+    kvm_vm
+        .arch_post_register_memory()
+        .map_err(|e| StartMicrovmError::KvmVm(VmError::Arch(e)))?;
+    let pmem_devices = pmem_devices
+        .into_iter()
+        .map(PmemReserved::map_files)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| DeviceManagerPersistError::PmemRestore(e.into()))?;
     let mapper_starts = ext2_mapper_starts(&pmem_devices);
 
     // All memslots are registered by now, see `create_vcpus`.

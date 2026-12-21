@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::device::{ConfigSpace, Pmem, PmemError};
+use super::device::{ConfigSpace, Pmem, PmemError, PmemReserved};
 use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::devices::virtio::pmem::{PMEM_NUM_QUEUES, PMEM_QUEUE_SIZE};
@@ -63,6 +63,17 @@ impl<'a> Persist<'a> for Pmem {
         constructor_args: Self::ConstructorArgs,
         state: &Self::State,
     ) -> Result<Self, Self::Error> {
+        Ok(Pmem::reserve_restored(constructor_args, state)?.map_files()?)
+    }
+}
+
+impl Pmem {
+    /// Restores a pmem device as `restore` does, with an ext2 device's files still to map
+    /// (`PmemReserved::map_files`), after its region is registered with KVM.
+    pub fn reserve_restored(
+        constructor_args: PmemConstructorArgs<'_>,
+        state: &PmemState,
+    ) -> Result<PmemReserved, PmemPersistError> {
         let queues = state.virtio_state.build_queues_checked(
             constructor_args.mem,
             VirtioDeviceType::Pmem,
@@ -70,7 +81,7 @@ impl<'a> Persist<'a> for Pmem {
             PMEM_QUEUE_SIZE,
         )?;
 
-        let mut pmem = Pmem::new_with_queues(
+        let mut reserved = Pmem::reserve_with_queues(
             constructor_args.vm,
             state.config.clone(),
             queues,
@@ -78,10 +89,10 @@ impl<'a> Persist<'a> for Pmem {
             Some(state.config_space),
             constructor_args.mapper_filter,
         )?;
-        pmem.rate_limiter = RateLimiter::restore((), &state.rate_limiter_state)
+        reserved.pmem.rate_limiter = RateLimiter::restore((), &state.rate_limiter_state)
             .map_err(PmemPersistError::RateLimiter)?;
 
-        Ok(pmem)
+        Ok(reserved)
     }
 }
 

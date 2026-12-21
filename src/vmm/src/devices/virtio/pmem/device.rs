@@ -307,7 +307,7 @@ impl Drop for PmemMmap {
 /// wait for an SRCU grace period (see `KvmVm::create_vcpus`).
 #[derive(Debug)]
 pub struct PmemReserved {
-    pmem: Pmem,
+    pub(super) pmem: Pmem,
     ext2_files: Option<Ext2Files>,
     mapper_filter: Option<Arc<BpfProgram>>,
 }

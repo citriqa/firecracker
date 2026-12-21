@@ -45,7 +45,7 @@ use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceT
 use crate::devices::virtio::mem::persist::VirtioMemPersistError;
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::net::persist::NetPersistError;
-use crate::devices::virtio::pmem::device::Pmem;
+use crate::devices::virtio::pmem::device::{Pmem, PmemReserved};
 use crate::devices::virtio::pmem::persist::{PmemConstructorArgs, PmemPersistError, PmemState};
 use crate::devices::virtio::rng::persist::EntropyPersistError;
 use crate::devices::virtio::vsock::{VsockError, VsockUnixBackendError};
@@ -878,6 +878,26 @@ impl DevicesState {
         mem: &GuestMemoryMmap,
         mapper_filter: Option<Arc<BpfProgram>>,
     ) -> Result<Vec<Pmem>, DeviceManagerPersistError> {
+        self.reserve_pmem_devices(vm, mem, mapper_filter)?
+            .into_iter()
+            .map(|reserved| {
+                reserved
+                    .map_files()
+                    .map_err(|e| DeviceManagerPersistError::PmemRestore(e.into()))
+            })
+            .collect()
+    }
+
+    /// Restore the pmem devices of this state as `restore_pmem_devices` does, with their ext2
+    /// files still to map (`PmemReserved::map_files`): their memslots are registered before the
+    /// irqchip is created, as a memslot registered after it waits for the SRCU grace period the
+    /// irqchip starts (see `KvmVm::create_vcpus`).
+    pub fn reserve_pmem_devices(
+        &self,
+        vm: &Arc<KvmVm>,
+        mem: &GuestMemoryMmap,
+        mapper_filter: Option<Arc<BpfProgram>>,
+    ) -> Result<Vec<PmemReserved>, DeviceManagerPersistError> {
         let states: Vec<&PmemState> = match &self.virtio_state {
             VirtioDevicesState::Mmio(state) => {
                 state.pmem_devices.iter().map(|s| &s.device_state).collect()
@@ -892,7 +912,7 @@ impl DevicesState {
         states
             .into_iter()
             .map(|state| {
-                Pmem::restore(
+                Pmem::reserve_restored(
                     PmemConstructorArgs {
                         mem,
                         vm: vm.clone(),
