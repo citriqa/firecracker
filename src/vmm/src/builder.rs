@@ -4,11 +4,13 @@
 //! Enables pre-boot setup, instantiation and booting of a Firecracker VMM.
 
 use std::fmt::Debug;
+use std::fs::File;
 use std::io;
 use std::os::unix::io::AsRawFd;
 #[cfg(feature = "gdb")]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use event_manager::SubscriberOps;
 use linux_loader::cmdline::Cmdline as LoaderKernelCmdline;
@@ -19,7 +21,7 @@ use vm_memory::{GuestAddress, GuestMemoryBackend};
 
 #[cfg(target_arch = "aarch64")]
 use crate::Vcpu;
-use crate::arch::{ConfigurationError, configure_system_for_boot, load_kernel};
+use crate::arch::{ConfigurationError, EntryPoint, configure_system_for_boot, load_kernel};
 #[cfg(target_arch = "aarch64")]
 use crate::construct_kvm_mpidrs;
 use crate::cpu_config::templates::{GetCpuTemplate, GetCpuTemplateError, GuestConfigError};
@@ -60,7 +62,7 @@ use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::snapshot::MemBackendType;
 use crate::vstate::kvm::{Kvm, KvmError};
-use crate::vstate::memory::GuestRegionMmap;
+use crate::vstate::memory::{GuestMemoryMmap, GuestRegionMmap};
 use crate::vstate::prefault::Prefault;
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::resources::ResourceAllocator;
@@ -132,6 +134,8 @@ pub enum StartMicrovmError {
     OpenBlockDevice(io::Error),
     /// Failed to spawn the block worker thread: {0}
     SpawnBlockWorker(BlockError),
+    /// Cannot spawn the thread that loads the kernel: {0}
+    SpawnKernelLoad(io::Error),
     /// Cannot restore microvm state: {0}
     RestoreMicrovmState(MicrovmStateError),
     /// Cannot resume the vCPUs of the built microVM: {0}
@@ -226,6 +230,9 @@ pub fn build_microvm_for_boot(
     vm.register_dram_memory_regions(guest_memory)?;
     // Populates while the rest is set up; joined before the vCPUs start.
     let prefault = Prefault::start(vm.guest_memory(), &vm_resources.machine_config.prefault)?;
+    // Loads into guest RAM while the VM is set up; joined before the vCPUs are created (see
+    // `KernelLoad`).
+    let kernel_load = KernelLoad::start(&boot_config.kernel_file, vm.guest_memory())?;
 
     // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
     // before they clone the GuestMemoryMmap object
@@ -264,8 +271,8 @@ pub fn build_microvm_for_boot(
         .collect::<Result<Vec<_>, _>>()?;
 
     // Once every memslot is registered: the SRCU grace period the irqchip starts then ends while
-    // the pmem devices map their files and the kernel and the initrd are loaded, before the first
-    // vCPU adds a memslot of KVM's own (see `create_vcpus`).
+    // the pmem devices map their files, the initrd is loaded and the kernel's loading ends,
+    // before the first vCPU adds a memslot of KVM's own (see `create_vcpus`).
     kvm_vm.arch_post_register_memory().map_err(VmError::Arch)?;
     let pmem_devices = pmem_devices
         .into_iter()
@@ -273,8 +280,8 @@ pub fn build_microvm_for_boot(
         .collect::<Result<Vec<_>, _>>()?;
     let mapper_starts = ext2_mapper_starts(&pmem_devices);
     let guest_memory = kvm_vm.guest_memory();
-    let entry_point = load_kernel(&boot_config.kernel_file, guest_memory)?;
     let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;
+    let entry_point = kernel_load.finish()?;
 
     let mut vcpus = kvm_vm.create_vcpus(vcpu_count)?;
 
@@ -930,6 +937,58 @@ fn attach_net_devices<'a, I: Iterator<Item = &'a Arc<Mutex<Net>>> + Debug>(
         )?;
     }
     Ok(())
+}
+
+/// The kernel's loading into guest RAM, on a thread of its own from when guest RAM is registered.
+/// Loading writes the image, and with it faults in (and zeroes) the guest pages it lands on: about
+/// 1.4 ms for a 9 MiB image on 2 MiB pages, which on the VMM thread ran while it had nothing but
+/// the SRCU grace period to wait for, and otherwise would precede the vCPUs' creation. The thread
+/// holds a clone of the guest memory, which keeps guest RAM mapped until it ends, and a clone of the
+/// kernel's file descriptor, which shares the file's offset: nothing else may read the kernel file
+/// until it is joined. It is joined before the vCPUs are created: it ends while the VMM thread runs
+/// without its seccomp filter, as the build does. Dropping it waits for it too.
+#[derive(Debug)]
+struct KernelLoad {
+    thread: Option<JoinHandle<Result<EntryPoint, ConfigurationError>>>,
+}
+
+impl KernelLoad {
+    /// Starts loading `kernel` into the RAM of `memory`.
+    fn start(kernel: &File, memory: &GuestMemoryMmap) -> Result<Self, StartMicrovmError> {
+        let kernel = kernel
+            .try_clone()
+            .map_err(|_| ConfigurationError::KernelFile)?;
+        let memory = memory.clone();
+        let thread = std::thread::Builder::new()
+            .name("fc_kernel_load".into())
+            .spawn(move || load_kernel(&kernel, &memory))
+            .map_err(StartMicrovmError::SpawnKernelLoad)?;
+        Ok(Self {
+            thread: Some(thread),
+        })
+    }
+
+    /// Waits until the kernel is loaded, and returns its entry point.
+    fn finish(mut self) -> Result<EntryPoint, ConfigurationError> {
+        let thread = self
+            .thread
+            .take()
+            .expect("joined only here or when dropped");
+        match thread.join() {
+            Ok(result) => result,
+            // Release builds abort on a panic; a test's panic goes on on this thread.
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
+
+impl Drop for KernelLoad {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            // A panic of the thread has been reported by the panic hook already.
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The start handles of the pmem devices' background mapping, to start once the vCPU threads run
