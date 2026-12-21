@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::devices::virtio::pmem::device::PmemError;
+use crate::devices::virtio::pmem::device::{Pmem, PmemError};
 use crate::devices::virtio::pmem::ext2_dir;
 use crate::vmm_config::RateLimiterConfig;
 
@@ -28,6 +28,10 @@ pub enum PmemConfigError {
     Ext2Size(u32),
     /// size_mib and root_entries of an ext2 pmem device come from its layout
     Ext2LayoutWithBuildOptions,
+    /// region_size_mib of an ext2 pmem device needs a layout
+    Ext2RegionSizeWithoutLayout,
+    /// The ext2 region size of {0} MiB is not a positive multiple of 2 MiB
+    Ext2RegionSize(u32),
     /// An ext2 pmem device cannot be hot-plugged
     Ext2Hotplug,
 }
@@ -83,6 +87,11 @@ pub struct PmemExt2Config {
     /// `path_on_host` keep the contents and sizes they had when it was built, and must itself
     /// stay unchanged while the microVM runs: it is mapped, not copied.
     pub layout: Option<String>,
+    /// Size of the device in MiB, a multiple of 2 MiB, when it has a layout: at least the size
+    /// of the layout's file system, the rest reading as zeros. By default the layout's size. A
+    /// size of its own lets a snapshot of the microVM be restored with another layout whose file
+    /// system fits it (`PmemOverride::ext2_layout`).
+    pub region_size_mib: Option<u32>,
 }
 
 impl PmemExt2Config {
@@ -91,6 +100,16 @@ impl PmemExt2Config {
         // Its files are mapped read-only from the host, and its metadata is not written back.
         if !read_only {
             return Err(PmemConfigError::Ext2NotReadOnly);
+        }
+        if let Some(region_mib) = self.region_size_mib {
+            // A file system built at start fills its region: only a layout can be smaller than
+            // the device. Whether it fits is checked once it is read.
+            if self.layout.is_none() {
+                return Err(PmemConfigError::Ext2RegionSizeWithoutLayout);
+            }
+            if region_mib == 0 || (u64::from(region_mib) << 20) % Pmem::ALIGNMENT != 0 {
+                return Err(PmemConfigError::Ext2RegionSize(region_mib));
+            }
         }
         if self.layout.is_some() {
             if self.size_mib.is_some() || self.root_entries.is_some() {
@@ -263,13 +282,44 @@ mod tests {
                         true,
                         PmemExt2Config {
                             root_entries: Some(vec!["a".into()]),
-                            ..layout
+                            ..layout.clone()
                         }
                     ),
                     false
                 )
                 .unwrap_err(),
             PmemConfigError::Ext2LayoutWithBuildOptions,
+        ));
+
+        let sized = |region_size_mib| PmemExt2Config {
+            region_size_mib: Some(region_size_mib),
+            ..layout.clone()
+        };
+        builder.build(config(true, sized(2)), false).unwrap();
+        // Above 4 GiB: only the file system is limited by the ext2 crate.
+        builder.build(config(true, sized(65536)), false).unwrap();
+        for region_size_mib in [0, 3] {
+            assert!(matches!(
+                builder
+                    .build(config(true, sized(region_size_mib)), false)
+                    .unwrap_err(),
+                PmemConfigError::Ext2RegionSize(s) if s == region_size_mib,
+            ));
+        }
+        assert!(matches!(
+            builder
+                .build(
+                    config(
+                        true,
+                        PmemExt2Config {
+                            region_size_mib: Some(64),
+                            ..built(Some(32))
+                        }
+                    ),
+                    false
+                )
+                .unwrap_err(),
+            PmemConfigError::Ext2RegionSizeWithoutLayout,
         ));
     }
 }

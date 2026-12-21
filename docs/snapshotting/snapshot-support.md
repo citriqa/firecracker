@@ -567,7 +567,9 @@ snapshot:
 - `drive_overrides` sets the backing file of block devices, each identified by
   its `drive_id`.
 - `pmem_overrides` sets the backing file of [pmem devices](../pmem.md), each
-  identified by its `id`.
+  identified by its `id`, and with `ext2_layout`, the layout of an
+  [ext2 device](../pmem.md#ext2-file-systems-of-host-directories), which may
+  present another file system than at the snapshot.
 
 For example, to load a snapshot whose drive `rootfs` is now backed by
 `./rootfs_moved.ext4`:

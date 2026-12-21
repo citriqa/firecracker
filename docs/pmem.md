@@ -176,6 +176,9 @@ of the [`ext2` crate](https://github.com/citriqa/crosvm-ext2):
   the files below `path_on_host` keep the contents and sizes they had when it was
   built, and must itself stay unchanged while the microVM runs: it is mapped, not
   copied.
+- `region_size_mib` - with a layout, the size of the device in MiB, a multiple
+  of 2: at least the size of the layout's file system, the rest reading as
+  zeros. By default the layout's size.
 
 ```json
 "pmem": [
@@ -211,6 +214,20 @@ one memory mapping of the Firecracker process: a directory with more files than
 A microVM with an ext2 device built at start cannot be snapshotted: a restore
 would build the file system again, and its metadata could differ from what the
 guest has cached. A device with a prebuilt layout is restored from the layout.
+
+A snapshot can also be restored with another layout, given as `ext2_layout` of
+a [pmem override](snapshotting/snapshot-support.md#overriding-host-resources)
+along with the directory as its `path_on_host`. The device keeps the size it
+had in the snapshot, so the new layout's file system must fit it: give the
+device a `region_size_mib` of its own, as large as the largest file system it is
+to present. This is only valid if nothing in the guest had read the file system
+when the snapshot was taken: it was not mounted, and nothing held the device
+open. Linux reads the first blocks of a block device when it probes it, to scan
+for partitions, and drops them once it closes the device again. The result of
+the scan stays: no partition table, for any layout written by `mklayout`, whose
+first 1024 bytes (before the superblock) are zero. The guest's memory holds
+the device's `struct page`s, so a snapshot of a guest that probed a large device
+spares a restored microVM their initialization (about 2 ms per GiB).
 
 ## Security
 

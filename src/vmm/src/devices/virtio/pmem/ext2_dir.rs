@@ -47,10 +47,12 @@ pub enum Ext2DirError {
     Build(anyhow::Error),
     /// Cannot read the layout {0:?}: {1:#}
     ReadLayout(PathBuf, anyhow::Error),
-    /// The layout {0:?} changed while it was read: its size is {1}, its region's {2}
-    LayoutChanged(PathBuf, u32, usize),
+    /// The layout {0:?} changed while it was read: its size is {1}, its header's was {2}
+    LayoutChanged(PathBuf, u32, u32),
     /// Region size {0} is not a multiple of 2 MiB
     Unaligned(u32),
+    /// The file system of {0} bytes does not fit the region of {1} bytes
+    RegionTooSmall(u32, usize),
     /// Cannot reserve the region: {0}
     Reserve(std::io::Error),
     /// Cannot open {0:?}: {1}
@@ -124,9 +126,10 @@ pub struct LazyMapping {
 
 /// Creates the region of the ext2 file system of the directory `root`, with its files still to
 /// map (`Ext2Files::map`). With a prebuilt layout, only the header of its `mappings` file is read
-/// here, for the region's size: the region can be registered with KVM before the mappings are
-/// read, so that reading them overlaps the wait for the SRCU grace period which the irqchip
-/// starts (see `KvmVm::create_vcpus`). A file system built at start is built here.
+/// here, for the file system's size, which the region must fit (`reserve_layout`): the region can
+/// be registered with KVM before the mappings are read, so that reading them overlaps the wait
+/// for the SRCU grace period which the irqchip starts (see `KvmVm::create_vcpus`). A file system
+/// built at start is built here.
 pub fn reserve_region(
     root: &Path,
     config: &PmemExt2Config,
@@ -136,7 +139,7 @@ pub fn reserve_region(
             let (region, layout) = build(root, config)?;
             (region, FilesSource::Built(layout))
         }
-        Some(dir) => reserve_layout(Path::new(dir))?,
+        Some(dir) => reserve_layout(Path::new(dir), config.region_size_mib)?,
     };
     let files = Ext2Files {
         root: root.to_path_buf(),
@@ -159,12 +162,13 @@ pub struct Ext2Files {
 enum FilesSource {
     /// A file system built at start: its metadata is in the region, its files' layout is this.
     Built(Layout),
-    /// A prebuilt layout: its directory, and its `mappings` file, whose header gave the region's
-    /// size.
+    /// A prebuilt layout: its directory, its `mappings` file, and the size of its file system,
+    /// which that file's header gave.
     Prebuilt {
         dir: PathBuf,
         mappings_path: PathBuf,
         mappings: File,
+        size: u32,
     },
 }
 
@@ -198,15 +202,21 @@ impl Ext2Files {
 
     /// The region's layout, its mappings checked against the region, and the files they map.
     fn open(self) -> Result<(Layout, OpenFiles), Ext2DirError> {
-        let (layout, metadata) = match self.source {
-            FilesSource::Built(layout) => (layout, Metadata::InRegion),
+        // The file system's size: a layout's may be smaller than its region, whose rest is no
+        // part of it, and no mapping may reach there.
+        let (layout, metadata, fs_len) = match self.source {
+            FilesSource::Built(layout) => (layout, Metadata::InRegion, self.region.len),
             FilesSource::Prebuilt {
                 dir,
                 mappings_path,
                 mappings,
-            } => read_layout(&dir, mappings_path, &mappings, self.region.len)?,
+                size,
+            } => {
+                let (layout, metadata) = read_layout(&dir, mappings_path, &mappings, size)?;
+                (layout, metadata, size as usize)
+            }
         };
-        check_mappings(&layout, self.region.len)?;
+        check_mappings(&layout, fs_len)?;
         let files = OpenFiles::new(self.root, metadata)?;
         Ok((layout, files))
     }
@@ -246,9 +256,10 @@ fn register_userfaultfd(region: RegionRange) -> Result<Uffd, userfaultfd::Error>
 /// The thread that maps the files of a region registered with a userfaultfd, and maps the file a
 /// fault is on before the next. Until it is started (`Ext2MapperStart`) it maps only what faults;
 /// then it maps every file in the background as well, the metadata first (`LazyFiles::run`). A
-/// fault in free space gets the zero page. Once every file is mapped, the thread closes the
-/// userfaultfd, which releases what is left registered (the free space, which then faults as
-/// ordinary memory) and lets the faults that came meanwhile retry, and ends.
+/// fault in free space, or past the file system's end, gets the zero page. Once every file is
+/// mapped, the thread closes the userfaultfd, which releases what is left registered (the free
+/// space and what lies past the end, which then faults as ordinary memory) and lets the faults
+/// that came meanwhile retry, and ends.
 ///
 /// Dropping the handle stops the thread and waits for it: the region must stay mapped until then.
 #[derive(Debug)]
@@ -492,14 +503,14 @@ impl LazyFiles {
         }
     }
 
-    /// Fills the page at `offset`, free space of the file system, with zeros, and wakes the faults
-    /// on it.
+    /// Fills the page at `offset`, free space of the file system or past its end, with zeros,
+    /// and wakes the faults on it.
     fn zero_page(&mut self, offset: usize) {
         let page = host_page_size();
         // SAFETY: the page lies within the region (`serve_faults`).
         let start = unsafe { self.region.ptr.add(offset / page * page) };
-        // SAFETY: the page is free space of the region, where nothing is mapped and which
-        // nothing refers to.
+        // SAFETY: the page is free space of the region (or past the file system), where nothing
+        // is mapped and which nothing refers to.
         match unsafe { self.uffd.zeropage(start.cast(), page, true) } {
             Ok(_) => {}
             // Filled for an earlier fault on it, whose wake-up this fault came too late for.
@@ -546,18 +557,26 @@ fn build(root: &Path, config: &PmemExt2Config) -> Result<(Ext2Region, Layout), E
     Ok((region, layout))
 }
 
-/// Reserves the region of the prebuilt layout in the directory `dir`, of the size the header of
-/// its `mappings` file gives; the mappings are read later (`read_layout`).
-fn reserve_layout(dir: &Path) -> Result<(Ext2Region, FilesSource), Ext2DirError> {
+/// Reserves the region of the prebuilt layout in the directory `dir`: of `region_size_mib`, if
+/// given, which the file system must fit, or else of the file system's size, which the header of
+/// its `mappings` file gives. The mappings are read later (`read_layout`).
+fn reserve_layout(
+    dir: &Path,
+    region_size_mib: Option<u32>,
+) -> Result<(Ext2Region, FilesSource), Ext2DirError> {
     let mappings_path = dir.join(ext2::MAPPINGS_FILE);
     let read_error = |e| Ext2DirError::ReadLayout(mappings_path.clone(), e);
     let mappings = File::open(&mappings_path).map_err(|e| read_error(e.into()))?;
     let (size, _) = Layout::read_header(&mappings).map_err(read_error)?;
     check_aligned(size)?;
 
-    let len = size as usize;
-    // Private anonymous memory: what no mapping covers is free space of the file system, which
-    // reads as the zero page and takes no memory.
+    // Validated as a multiple of 2 MiB by `PmemExt2Config::validate`.
+    let len = region_size_mib.map_or(size as usize, |mib| u64_to_usize(u64::from(mib) << 20));
+    if size as usize > len {
+        return Err(Ext2DirError::RegionTooSmall(size, len));
+    }
+    // Private anonymous memory: what no mapping covers, free space of the file system or what
+    // lies past its end, reads as the zero page and takes no memory.
     // SAFETY: a new mapping at an address the kernel chooses; the result is checked.
     let ptr = unsafe {
         libc::mmap(
@@ -580,17 +599,19 @@ fn reserve_layout(dir: &Path) -> Result<(Ext2Region, FilesSource), Ext2DirError>
         dir: dir.to_path_buf(),
         mappings_path,
         mappings,
+        size,
     };
     Ok((region, source))
 }
 
 /// Reads the mappings of the prebuilt layout in the directory `dir`, from its `mappings` file,
-/// whose header gave the size `len` of its region (`reserve_layout`), and opens its metadata.
+/// whose header gave the size `size` of its file system (`reserve_layout`), and opens its
+/// metadata.
 fn read_layout(
     dir: &Path,
     mappings_path: PathBuf,
     mappings: &File,
-    len: usize,
+    size: u32,
 ) -> Result<(Layout, Metadata), Ext2DirError> {
     // SAFETY: the layout stays unchanged while the microVM runs, as the files it maps do
     // (`PmemExt2Config::layout`).
@@ -599,9 +620,13 @@ fn read_layout(
         Err(e) => return Err(Ext2DirError::ReadLayout(mappings_path, e)),
     };
     // Read again with the mappings: a file changed since would describe another file system
-    // than the region the guest sees has room for.
-    if layout.size as usize != len {
-        return Err(Ext2DirError::LayoutChanged(mappings_path, layout.size, len));
+    // than the one the region was reserved for.
+    if layout.size != size {
+        return Err(Ext2DirError::LayoutChanged(
+            mappings_path,
+            layout.size,
+            size,
+        ));
     }
     let metadata_path = dir.join(ext2::METADATA_FILE);
     let metadata =
@@ -818,6 +843,7 @@ mod tests {
             size_mib: Some(16),
             root_entries: entries(),
             layout: None,
+            region_size_mib: None,
         };
         let (region, layout) = map_eagerly(src.as_path(), &config);
         assert_eq!(region.len, 16 << 20);
@@ -946,6 +972,7 @@ mod tests {
             size_mib: None,
             root_entries: None,
             layout: Some(out.as_path().to_str().unwrap().to_string()),
+            region_size_mib: None,
         }
     }
 
@@ -956,6 +983,7 @@ mod tests {
             size_mib: None,
             root_entries: None,
             layout: Some(src.as_path().join("nowhere").to_str().unwrap().to_string()),
+            region_size_mib: None,
         };
         assert!(matches!(
             map_region(src.as_path(), &config, None).unwrap_err(),
@@ -986,6 +1014,7 @@ mod tests {
             size_mib: None,
             root_entries: None,
             layout: Some(out.as_path().to_str().unwrap().to_string()),
+            region_size_mib: None,
         };
         assert!(matches!(
             map_region(src.as_path(), &config, None).unwrap_err(),
@@ -999,8 +1028,8 @@ mod tests {
         let (out, _) = prebuilt_layout(src.as_path());
         let (region, files) = reserve_region(src.as_path(), &layout_config(&out)).unwrap();
         assert_eq!(region.len, BLOCK_GROUP_SIZE as usize);
-        // The region's size in the header (after the 8-byte magic) changes before the mappings
-        // are read.
+        // The file system's size in the header (after the 8-byte magic) changes before the
+        // mappings are read.
         let size = 2 * BLOCK_GROUP_SIZE;
         std::fs::OpenOptions::new()
             .write(true)
@@ -1013,10 +1042,63 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Ext2DirError::LayoutChanged(_, s, len) if s == size && len == region.len
+                Ext2DirError::LayoutChanged(_, s, was) if s == size && was == BLOCK_GROUP_SIZE
             ),
             "{err}"
         );
+    }
+
+    /// The layout of `out` in a region of `region_size_mib`.
+    fn sized_layout_config(out: &TempDir, region_size_mib: u32) -> PmemExt2Config {
+        PmemExt2Config {
+            region_size_mib: Some(region_size_mib),
+            ..layout_config(out)
+        }
+    }
+
+    #[test]
+    fn test_region_larger_than_layout() {
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        let (fitting, _) = map_eagerly(src.as_path(), &layout_config(&out));
+        let fs_len = fitting.len;
+        let config = sized_layout_config(&out, 3 * (BLOCK_GROUP_SIZE >> 20));
+
+        // The file system at the start of the region, zeros after it.
+        let (eager, _) = map_eagerly(src.as_path(), &config);
+        assert_eq!(eager.len, 3 * fs_len);
+        assert!(bytes(&eager)[..fs_len] == bytes(&fitting)[..]);
+        assert!(bytes(&eager)[fs_len..].iter().all(|b| *b == 0));
+
+        // The mapping thread serves the faults past the file system's end as free space.
+        let (region, mapper) = map_region(
+            src.as_path(),
+            &config,
+            Some(LazyMapping {
+                id: "larger".into(),
+                seccomp_filter: Arc::new(vec![]),
+            }),
+        )
+        .unwrap();
+        // As in `test_lazy`.
+        assert!(mapper.is_some(), "no userfaultfd, mapped eagerly");
+        assert!(
+            bytes(&region) == bytes(&eager),
+            "lazily mapped region differs"
+        );
+        drop(mapper);
+    }
+
+    #[test]
+    fn test_region_smaller_than_layout() {
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        let region_mib = (BLOCK_GROUP_SIZE >> 20) - 2;
+        assert!(matches!(
+            map_region(src.as_path(), &sized_layout_config(&out, region_mib), None).unwrap_err(),
+            Ext2DirError::RegionTooSmall(s, len)
+                if s == BLOCK_GROUP_SIZE && len == u64_to_usize(u64::from(region_mib) << 20)
+        ));
     }
 
     /// A layout of metadata mappings at `(mem_offset, length)`, in this order in its file.

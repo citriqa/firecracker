@@ -396,6 +396,11 @@ mod tests {
                 {
                     "id": "pmem0",
                     "path_on_host": "/new/pmem0.img"
+                },
+                {
+                    "id": "store",
+                    "path_on_host": "/new/store",
+                    "ext2_layout": "/new/store-layout"
                 }
             ]
         }"#;
@@ -419,10 +424,18 @@ mod tests {
                     path_on_host: String::from("/new/scratch.ext4"),
                 },
             ],
-            pmem_overrides: vec![PmemOverride {
-                id: String::from("pmem0"),
-                path_on_host: String::from("/new/pmem0.img"),
-            }],
+            pmem_overrides: vec![
+                PmemOverride {
+                    id: String::from("pmem0"),
+                    path_on_host: String::from("/new/pmem0.img"),
+                    ext2_layout: None,
+                },
+                PmemOverride {
+                    id: String::from("store"),
+                    path_on_host: String::from("/new/store"),
+                    ext2_layout: Some(String::from("/new/store-layout")),
+                },
+            ],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };

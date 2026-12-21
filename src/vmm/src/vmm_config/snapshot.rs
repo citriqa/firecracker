@@ -97,6 +97,12 @@ pub struct PmemOverride {
     pub id: String,
     /// The new path of the pmem device's backing file
     pub path_on_host: String,
+    /// For an ext2 device with a layout: the layout to present instead
+    /// (`PmemExt2Config::layout`). The device keeps its size, which the new file system must
+    /// fit (`PmemExt2Config::region_size_mib`). Only valid if nothing in the guest had read the
+    /// file system when the snapshot was taken (it was not mounted or otherwise held open), as
+    /// the guest's caches would otherwise hold the old one's contents.
+    pub ext2_layout: Option<String>,
 }
 
 /// Selects the huge-page configuration to use when loading a snapshot.

@@ -125,6 +125,7 @@ mod tests {
                 size_mib: Some(32),
                 root_entries: Some(vec!["a".to_string(), "b".to_string()]),
                 layout: None,
+                region_size_mib: None,
             }),
             ..Default::default()
         };

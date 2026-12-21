@@ -541,11 +541,17 @@ fn apply_device_overrides<Tr>(
         }
     }
     for entry in &params.pmem_overrides {
-        device_state_mut(&mut devices.pmem_devices, &entry.id)
+        let config = &mut device_state_mut(&mut devices.pmem_devices, &entry.id)
             .ok_or(SnapshotStateFromFileError::UnknownPmemDevice)?
-            .config
-            .path_on_host
-            .clone_from(&entry.path_on_host);
+            .config;
+        config.path_on_host.clone_from(&entry.path_on_host);
+        if let Some(new_layout) = &entry.ext2_layout {
+            // Restoring the device reads the new layout, and checks that it fits.
+            match config.ext2.as_mut().and_then(|ext2| ext2.layout.as_mut()) {
+                Some(layout) => layout.clone_from(new_layout),
+                None => return Err(SnapshotStateFromFileError::PmemWithoutExt2Layout),
+            }
+        }
     }
     Ok(())
 }
@@ -578,6 +584,8 @@ pub enum SnapshotStateFromFileError {
     VhostUserDrive,
     /// Unknown Pmem Device.
     UnknownPmemDevice,
+    /// Cannot override the ext2 layout of a pmem device without one.
+    PmemWithoutExt2Layout,
 }
 
 fn snapshot_state_from_file(
@@ -884,6 +892,7 @@ mod tests {
                 pmem_overrides: vec![PmemOverride {
                     id: String::from("pmem"),
                     path_on_host: String::from("/pmem_override"),
+                    ext2_layout: None,
                 }],
                 ..default_load_snapshot_params()
             };
@@ -906,6 +915,62 @@ mod tests {
         for (vmm, is_pci) in [(default_vmm(), false), (default_vmm_with_pci(), true)] {
             let mut states = vmm_with_devices(vmm).device_manager.save().virtio_state;
             assert_eq!(matches!(states, VirtioDevicesState::Pci(_)), is_pci);
+            match &mut states {
+                VirtioDevicesState::Mmio(devices) => check(devices),
+                VirtioDevicesState::Pci(pci) => check(&mut pci.virtio_devices),
+            }
+        }
+    }
+
+    #[test]
+    fn test_apply_pmem_layout_override() {
+        fn check<Tr>(devices: &mut DeviceStates<Tr>) {
+            use crate::vmm_config::pmem::PmemExt2Config;
+
+            let params = LoadSnapshotParams {
+                pmem_overrides: vec![PmemOverride {
+                    id: String::from("pmem"),
+                    path_on_host: String::from("/store"),
+                    ext2_layout: Some(String::from("/layout_override")),
+                }],
+                ..default_load_snapshot_params()
+            };
+            // A file-backed device has no layout to replace.
+            assert!(matches!(
+                apply_device_overrides(devices, &params),
+                Err(SnapshotStateFromFileError::PmemWithoutExt2Layout)
+            ));
+
+            let pmem = device_state_mut(&mut devices.pmem_devices, "pmem").unwrap();
+            pmem.config.ext2 = Some(PmemExt2Config {
+                layout: Some(String::from("/layout")),
+                region_size_mib: Some(64),
+                ..Default::default()
+            });
+            apply_device_overrides(devices, &params).unwrap();
+            let pmem = device_state_mut(&mut devices.pmem_devices, "pmem").unwrap();
+            assert_eq!(pmem.config.path_on_host, "/store");
+            let ext2 = pmem.config.ext2.as_ref().unwrap();
+            assert_eq!(ext2.layout.as_deref(), Some("/layout_override"));
+            // The region keeps its size.
+            assert_eq!(ext2.region_size_mib, Some(64));
+        }
+
+        // Only a pmem device: the other devices of `vmm_with_devices` take no part in this, and
+        // its network device needs a tap, which takes CAP_NET_ADMIN.
+        for mut vmm in [default_vmm(), default_vmm_with_pci()] {
+            let mut event_manager = EventManager::new().expect("Cannot create EventManager");
+            let config = PmemConfig {
+                id: String::from("pmem"),
+                ..Default::default()
+            };
+            insert_pmem_devices(
+                &mut vmm,
+                &mut default_kernel_cmdline(),
+                &mut event_manager,
+                vec![config],
+            );
+            let mut states = vmm.device_manager.save().virtio_state;
             match &mut states {
                 VirtioDevicesState::Mmio(devices) => check(devices),
                 VirtioDevicesState::Pci(pci) => check(&mut pci.virtio_devices),
@@ -942,6 +1007,7 @@ mod tests {
             params.pmem_overrides = vec![PmemOverride {
                 id: String::from("root"),
                 path_on_host: String::from("/root_override"),
+                ext2_layout: None,
             }];
             assert!(matches!(
                 apply_device_overrides(devices, &params),

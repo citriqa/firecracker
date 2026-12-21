@@ -1613,6 +1613,13 @@ definitions:
           Host path of a prebuilt layout of the directory, used instead of building the file
           system at start. It is only valid while the files below path_on_host keep the
           contents and sizes they had when it was built.
+      region_size_mib:
+        type: integer
+        description:
+          Size of the device in MiB, a multiple of 2, when it has a layout. At least the size
+          of the layout's file system; the rest reads as zeros. By default the layout's size.
+          A size of its own lets a snapshot be restored with another layout whose file system
+          fits it (ext2_layout of a pmem override).
 
   EnclaveConfig:
     type: object
@@ -2227,6 +2234,15 @@ definitions:
           The new path of the pmem device's backing file. The file must have the
           same contents as the device's backing file when the snapshot was
           created.
+      ext2_layout:
+        type: string
+        description:
+          For an ext2 device with a layout, the layout to present instead, whose file
+          system may differ from the one at the snapshot. The device keeps its size, which
+          the new file system must fit (region_size_mib). Only valid if nothing in the guest
+          had read the file system when the snapshot was taken (it was not mounted or
+          otherwise held open), as the guest's caches would otherwise hold the old one's
+          contents.
 
   SnapshotLoadParams:
     type: object

@@ -14,6 +14,11 @@ and this project adheres to
   directory to the guest as a read-only ext2 file system whose files are mapped
   from the host, built when the device is created or read from a prebuilt
   layout. See [Ext2 file systems of host directories](docs/pmem.md#ext2-file-systems-of-host-directories).
+- Added the `region_size_mib` option of an ext2 `virtio-pmem` device with a
+  layout, and the `ext2_layout` field of a pmem override on snapshot load: a
+  snapshot of a guest that had not read the file system can be restored with
+  another layout that fits the device. See
+  [Ext2 file systems of host directories](docs/pmem.md#ext2-file-systems-of-host-directories).
 - The files of an ext2 `virtio-pmem` device are mapped lazily, by a thread of
   the new optional seccomp thread category `pmem_mapper`, if a userfaultfd can
   serve the region.
