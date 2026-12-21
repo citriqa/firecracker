@@ -247,10 +247,6 @@ pub fn build_microvm_for_boot(
         None
     };
 
-    // As soon as the guest memory is registered: the SRCU grace period the irqchip starts then
-    // ends while the pmem devices are set up, see `create_vcpus`.
-    vm.arch_post_register_memory().map_err(VmError::Arch)?;
-
     let kvm_vm = Arc::new(vm);
     let vm = Vm::Kvm(kvm_vm.clone());
 
@@ -268,7 +264,14 @@ pub fn build_microvm_for_boot(
         .collect::<Result<Vec<_>, _>>()?;
     let mapper_starts = ext2_mapper_starts(&pmem_devices);
 
-    // All memslots are registered by now, see `create_vcpus`.
+    // Once every memslot is registered: the SRCU grace period the irqchip starts then ends while
+    // the kernel and the initrd are loaded, before the first vCPU adds a memslot of KVM's own
+    // (see `create_vcpus`).
+    kvm_vm.arch_post_register_memory().map_err(VmError::Arch)?;
+    let guest_memory = kvm_vm.guest_memory();
+    let entry_point = load_kernel(&boot_config.kernel_file, guest_memory)?;
+    let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;
+
     let mut vcpus = kvm_vm.create_vcpus(vcpu_count)?;
 
     let mut device_manager = DeviceManager::new(
@@ -281,10 +284,6 @@ pub fn build_microvm_for_boot(
         vm_resources.machine_config.pcie_hotplug_ports,
         seccomp_filters.get("blk_worker").cloned(),
     )?;
-
-    let guest_memory = kvm_vm.guest_memory();
-    let entry_point = load_kernel(&boot_config.kernel_file, guest_memory)?;
-    let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;
 
     if !vm_resources.pci_enabled {
         boot_cmdline.insert("pci", "off")?;
@@ -620,7 +619,8 @@ pub fn build_microvm_from_snapshot(
     vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
         .map_err(StartMicrovmError::KvmVm)?;
     vm.set_uffd(uffd);
-    // As soon as the guest memory is registered, see `build_microvm_for_boot`.
+    // As soon as the guest memory is registered: the grace period the irqchip starts then runs
+    // while the pmem devices read their layouts, see `create_vcpus`.
     vm.arch_post_register_memory()
         .map_err(|e| StartMicrovmError::KvmVm(VmError::Arch(e)))?;
 

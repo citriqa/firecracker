@@ -239,10 +239,12 @@ impl KvmVm {
     /// SRCU grace period, which takes a few ticks (20-30 ms at HZ=100, 1-3 ms at HZ=1000), and a
     /// memslot update issued after it waits for the grace period to end. Intel hosts make one while
     /// creating the first vCPU: KVM adds its own APIC access page memslot. So on x86_64,
-    /// `arch_post_register_memory` creates the irqchip as soon as the guest memory is registered,
-    /// and the grace period runs while the rest is set up; the memslots of pmem devices, which
-    /// come after it, wait only for what is left of it. On aarch64, where the GIC follows the
-    /// vCPUs, register every memslot before calling this.
+    /// `arch_post_register_memory` creates the irqchip ahead of this, and the grace period runs
+    /// while other work is done: on boot, once every memslot is registered, loading the kernel and
+    /// the initrd; on restore, which has no such work, before the memslots of pmem devices, which
+    /// then wait only for what is left of it. On aarch64, where the GIC follows the vCPUs, register
+    /// every memslot before calling this. Registering an ioeventfd (attaching a virtio device)
+    /// starts a grace period too: create the vCPUs before.
     pub fn create_vcpus(&self, vcpu_count: u8) -> Result<Vec<Vcpu>, VmError> {
         self.arch_pre_create_vcpus(vcpu_count)?;
 

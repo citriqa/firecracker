@@ -190,8 +190,8 @@ impl KvmVm {
         .map_err(KvmVmError::FilterAmdPmuMsrs)
     }
 
-    /// Setup once the guest memory is registered: creates the irqchip, as early as the memslots
-    /// allow (see `KvmVm::create_vcpus`).
+    /// Setup once the guest memory is registered: creates the irqchip ahead of the vCPUs (see
+    /// `KvmVm::create_vcpus`).
     pub fn arch_post_register_memory(&self) -> Result<(), KvmVmError> {
         self.setup_irqchip()
     }
