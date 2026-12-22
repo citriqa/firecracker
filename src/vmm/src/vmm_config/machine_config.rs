@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::fmt::Debug;
 use std::num::NonZeroU16;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::arch::{MAX_GUEST_MEM_SIZE, host_page_size};
 use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
+use crate::logger::warn;
 use crate::pci::bus::MAX_PCI_BUSES;
 use crate::utils::checked_mib_to_bytes;
 use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
+use crate::vstate::vm::MAX_SUPPORTED_KVM_VCPUS;
 
 /// The default memory size of the VM, in MiB.
 pub const DEFAULT_MEM_SIZE_MIB: usize = 128;
@@ -117,11 +120,82 @@ impl From<HugePageConfig> for Option<memfd::HugetlbSize> {
     }
 }
 
+/// The number of vCPUs `"vcpu_count": "host"` stands for: the CPUs this process may run on (its
+/// affinity mask, which a cgroup's cpuset or a service manager's CPU affinity narrows), at most
+/// [`MAX_SUPPORTED_KVM_VCPUS`], or the error of reading the mask. Read once: `main` calls this
+/// before any seccomp filter is installed, as a configuration given through the API is parsed in
+/// a thread whose filter does not allow `sched_getaffinity`.
+pub fn host_vcpu_count() -> Result<u16, std::io::ErrorKind> {
+    static COUNT: LazyLock<Result<u16, std::io::ErrorKind>> = LazyLock::new(|| {
+        // SAFETY: an all-zero cpu_set_t is a valid empty set.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: the pointer and size describe `set`, which outlives the call.
+        let ret =
+            unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error().kind());
+        }
+        // SAFETY: `set` was filled in by the kernel.
+        let cpus = unsafe { libc::CPU_COUNT(&set) };
+        let max = MAX_SUPPORTED_KVM_VCPUS;
+        match u16::try_from(cpus) {
+            Ok(count) if count <= max => Ok(count),
+            _ => {
+                warn!("vcpu_count \"host\": {cpus} host CPUs, using the maximum of {max} vCPUs");
+                Ok(max)
+            }
+        }
+    });
+    *COUNT
+}
+
+/// A vCPU count as a number, or `"host"` for [`host_vcpu_count`].
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VcpuCountValue {
+    Count(u16),
+    Named(String),
+}
+
+impl VcpuCountValue {
+    fn resolve<E: serde::de::Error>(self) -> Result<u16, E> {
+        match self {
+            VcpuCountValue::Count(count) => Ok(count),
+            VcpuCountValue::Named(name) if name == "host" => host_vcpu_count().map_err(|kind| {
+                E::custom(format!(
+                    "vcpu_count \"host\": cannot read this process's CPU affinity: {kind}"
+                ))
+            }),
+            VcpuCountValue::Named(name) => Err(E::custom(format!(
+                "vcpu_count must be a number or \"host\", not \"{name}\""
+            ))),
+        }
+    }
+}
+
+fn deserialize_vcpu_count<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    VcpuCountValue::deserialize(deserializer)?.resolve()
+}
+
+fn deserialize_optional_vcpu_count<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<VcpuCountValue>::deserialize(deserializer)?
+        .map(VcpuCountValue::resolve)
+        .transpose()
+}
+
 /// Struct used in PUT `/machine-config` API call.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
-    /// Number of vcpu to start.
+    /// Number of vcpu to start. In a configuration, also `"host"`: as many as this process may
+    /// run on ([`host_vcpu_count`]), resolved when the configuration is read.
+    #[serde(deserialize_with = "deserialize_vcpu_count")]
     pub vcpu_count: u16,
     /// The memory size in MiB.
     pub mem_size_mib: usize,
@@ -251,8 +325,8 @@ impl Default for MachineConfig {
 #[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfigUpdate {
-    /// Number of vcpu to start.
-    #[serde(default)]
+    /// Number of vcpu to start, or `"host"` as in [`MachineConfig::vcpu_count`].
+    #[serde(default, deserialize_with = "deserialize_optional_vcpu_count")]
     pub vcpu_count: Option<u16>,
     /// The memory size in MiB.
     #[serde(default)]
@@ -446,7 +520,7 @@ mod tests {
     use crate::arch::host_page_size;
     use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
     use crate::vmm_config::machine_config::{
-        MachineConfig, MachineConfigError, MachineConfigUpdate, PrefaultRange,
+        MachineConfig, MachineConfigError, MachineConfigUpdate, PrefaultRange, host_vcpu_count,
     };
     use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
 
@@ -643,5 +717,50 @@ mod tests {
                 .unwrap()
                 .contains("mem_backend")
         );
+    }
+
+    #[test]
+    fn test_vcpu_count_host() {
+        // SAFETY: an all-zero cpu_set_t is a valid empty set.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: the pointer and size describe `set`, which outlives the call.
+        let ret =
+            unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+        assert_eq!(ret, 0);
+        // SAFETY: filled in by the kernel.
+        let cpus = unsafe { libc::CPU_COUNT(&set) };
+        let expected = u16::try_from(cpus)
+            .unwrap()
+            .min(crate::vstate::vm::MAX_SUPPORTED_KVM_VCPUS);
+        assert_eq!(host_vcpu_count(), Ok(expected));
+
+        // "host" in a configuration and in an update is resolved to that count; a number stays
+        // as it is, and the count serializes as a number.
+        let config =
+            serde_json::from_str::<MachineConfig>(r#"{"vcpu_count": "host", "mem_size_mib": 128}"#)
+                .unwrap();
+        assert_eq!(config.vcpu_count, expected);
+        assert!(
+            serde_json::to_string(&config)
+                .unwrap()
+                .contains(&format!("\"vcpu_count\":{expected}"))
+        );
+        let update =
+            serde_json::from_str::<MachineConfigUpdate>(r#"{"vcpu_count": "host"}"#).unwrap();
+        assert_eq!(update.vcpu_count, Some(expected));
+        let update = serde_json::from_str::<MachineConfigUpdate>(r#"{"vcpu_count": 3}"#).unwrap();
+        assert_eq!(update.vcpu_count, Some(3));
+        assert_eq!(
+            serde_json::from_str::<MachineConfigUpdate>("{}")
+                .unwrap()
+                .vcpu_count,
+            None
+        );
+
+        // Any other name fails, with the reason.
+        let err =
+            serde_json::from_str::<MachineConfig>(r#"{"vcpu_count": "all", "mem_size_mib": 128}"#)
+                .unwrap_err();
+        assert!(err.to_string().contains("not \"all\""), "{err}");
     }
 }

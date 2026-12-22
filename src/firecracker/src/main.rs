@@ -39,6 +39,7 @@ use vmm::seccomp::BpfThreadMap;
 use vmm::signal_handler::register_signal_handlers;
 use vmm::snapshot::{SnapshotError, get_format_version};
 use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
+use vmm::vmm_config::machine_config::host_vcpu_count;
 use vmm::vmm_config::metrics::{MetricsConfig, MetricsConfigError, init_metrics};
 use vmm::{EventManager, FcExitCode, HTTP_MAX_PAYLOAD_SIZE};
 use vmm_sys_util::terminal::Terminal;
@@ -125,6 +126,10 @@ fn main_exec() -> Result<(), MainError> {
     // First call to this function updates the value to current
     // host page size.
     _ = host_page_size();
+    // Reads the affinity mask `"vcpu_count": "host"` stands for while no seccomp filter is
+    // installed yet: the API thread's filter does not allow `sched_getaffinity`. A failure is
+    // reported when a configuration asks for "host".
+    _ = host_vcpu_count();
 
     // We need this so that we can reset terminal to canonical mode if panic occurs.
     let stdin = io::stdin();
