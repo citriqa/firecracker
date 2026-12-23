@@ -24,7 +24,8 @@ Firecracker snapshot consists of 2 files:
 > Arguments:
 >
 > - `MEMORY_PATH` - path to the `memory` file
-> - `DIFF_PATH` - path to the `diff` file
+> - `DIFF_PATH` - path to the `diff` file. Not a `full` snapshot's memory file,
+>   whose holes stand for zero pages: they would be taken for unchanged ones.
 >
 > Usage:
 >

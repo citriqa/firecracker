@@ -332,10 +332,11 @@ handle the memory snapshot files.
 
 The userfaultfd (uffd) handler[^uffd] will need to handle the entire
 hotpluggable memory range even if unplugged. The uffd handler may decide to
-unregister unplugged memory ranges (holes in the memory file). The uffd handler
-will also need to handle `UFFD_EVENT_REMOVE` events for hot-removed blocks,
-either unregistering the range or storing the information and returning an empty
-page on the next access.
+unregister unplugged memory ranges. These are holes in the memory file, but not
+every hole is unplugged: a full snapshot's zero pages are holes too. The uffd
+handler will also need to handle `UFFD_EVENT_REMOVE` events for hot-removed
+blocks, either unregistering the range or storing the information and returning
+an empty page on the next access.
 
 ### Vhost-user
 

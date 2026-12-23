@@ -52,7 +52,7 @@
             },
             {
                 "syscall": "fallocate",
-                "comment": "Used by the VirtIO block device to punch holes for discard on regular backing files",
+                "comment": "Used by the VirtIO block device to punch holes for discard on regular backing files, and to leave zero pages out of snapshot memory files",
                 "args": [
                     {
                         "index": 1,

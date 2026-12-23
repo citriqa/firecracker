@@ -28,7 +28,7 @@ use vm_memory::{
 };
 
 use crate::arch::host_page_size;
-use crate::logger::error;
+use crate::logger::{debug, error, warn};
 use crate::utils::{mib_to_bytes, u64_to_usize};
 use crate::vmm_config::machine_config::HugePageConfig;
 use crate::vstate::vm::{KvmVm, VmError};
@@ -46,8 +46,6 @@ const HUGETLB_FLAG_MASK: libc::c_int = libc::MAP_HUGETLB | (0x3F << libc::MAP_HU
 /// Errors associated with dumping guest memory to file.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum MemoryError {
-    /// Cannot dump memory: {0}
-    WriteMemory(GuestMemoryError),
     /// Cannot create mmap region: {0}
     MmapRegionError(MmapRegionError),
     /// Cannot create guest memory
@@ -83,6 +81,8 @@ pub enum MemoryError {
     SlotSizeTooLarge,
     /// Seek error: {0}
     SeekError(std::io::Error),
+    /// Cannot leave zero pages out of the snapshot file: {0}
+    ZeroRange(std::io::Error),
     /// Volatile memory error: {0}
     VolatileMemoryError(vm_memory::VolatileMemoryError),
 }
@@ -440,7 +440,137 @@ impl From<&GuestMemorySlot<'_>> for kvm_userspace_memory_region {
     }
 }
 
+/// A writer of a full memory snapshot (`GuestMemoryExtension::dump`), which leaves the guest's
+/// all-zero pages out.
+pub trait MemoryDumpWriter: WriteVolatile + Seek {
+    /// Makes the next `len` bytes from the current position read as zeros, and moves past them.
+    fn zero_range(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl MemoryDumpWriter for File {
+    /// Punches a hole where the file has data, and extends it where it ends: either way the range
+    /// takes no space. Writes zeros if the file system cannot punch holes. The file may be an
+    /// earlier snapshot, even the one this microVM runs from and maps privately. Its guest's
+    /// memory does not change then: where the guest has zeroed a page, punching keeps its private
+    /// copy, and elsewhere the file's page was zero already.
+    fn zero_range(&mut self, len: u64) -> io::Result<()> {
+        let start = self.stream_position()?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let file_len = self.metadata()?.len();
+        if start < file_len {
+            let punch_len = end.min(file_len) - start;
+            let offset = libc::off_t::try_from(start)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let punch = libc::off_t::try_from(punch_len)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: an fallocate on this file's descriptor; the result is checked.
+            let r = unsafe {
+                libc::fallocate(
+                    self.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    offset,
+                    punch,
+                )
+            };
+            if r != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+                    return Err(err);
+                }
+                write_zeros(self, punch_len)?;
+            }
+        }
+        if end > file_len {
+            self.set_len(end)?;
+        }
+        self.seek(SeekFrom::Start(end))?;
+        Ok(())
+    }
+}
+
+/// Writes `len` zero bytes at the file's current position.
+fn write_zeros(file: &mut File, mut len: u64) -> io::Result<()> {
+    use std::io::Write;
+
+    static ZEROS: [u8; 65536] = [0; 65536];
+    while len > 0 {
+        let n = usize::try_from(len).map_or(ZEROS.len(), |len| len.min(ZEROS.len()));
+        file.write_all(&ZEROS[..n])?;
+        len -= n as u64;
+    }
+    Ok(())
+}
+
 impl<'a> GuestMemorySlot<'a> {
+    /// Dumps the slot onto the writer, its all-zero pages as zero ranges (holes in a file).
+    /// `pagemap` as in [`page_states`].
+    // Inlined into a large caller, a loop like this runs out of registers (see `dump_dirty`).
+    #[inline(never)]
+    pub(crate) fn dump_sparse<T: MemoryDumpWriter>(
+        &self,
+        writer: &mut T,
+        page_size: usize,
+        pagemap: Option<&File>,
+    ) -> Result<(), MemoryError> {
+        // A slot is a whole number of pages: KVM rejects any other size.
+        let pages = self.slice.len() / page_size;
+        let slot_addr = self.slice.ptr_guard().as_ptr() as usize;
+        // The states of the pages from `window_start` on.
+        let mut window: Vec<PageState> = Vec::new();
+        let mut window_start = 0;
+        let mut buf = vec![0u8; page_size];
+        let mut is_zero = |page: usize| -> Result<bool, MemoryError> {
+            if !(window_start..window_start + window.len()).contains(&page) {
+                window = page_states(
+                    pagemap,
+                    slot_addr + page * page_size,
+                    (pages - page).min(DUMP_WINDOW_PAGES),
+                    page_size,
+                );
+                window_start = page;
+            }
+            match window[page - window_start] {
+                PageState::Zero => return Ok(true),
+                PageState::Unreadable => return Ok(false),
+                PageState::Readable => (),
+            }
+            // Copied out first: guest memory is only accessed volatilely.
+            self.slice
+                .subslice(page * page_size, page_size)?
+                .copy_to(&mut buf[..]);
+            // Small chunks, each or-ed together, vectorize where an early-exit scan would not.
+            // A page is a multiple of 64 bytes, so no remainder is left out.
+            Ok(buf
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .all(|c| c.iter().fold(0u8, |a, b| a | b) == 0))
+        };
+
+        // Each run of pages, zero or not, in one call.
+        let mut start = 0;
+        while start < pages {
+            let zero = is_zero(start)?;
+            let mut end = start + 1;
+            while end < pages && is_zero(end)? == zero {
+                end += 1;
+            }
+            let len = (end - start) * page_size;
+            if zero {
+                writer
+                    .zero_range(len as u64)
+                    .map_err(MemoryError::ZeroRange)?;
+            } else {
+                let run = self.slice.subslice(start * page_size, len)?;
+                writer.write_all_volatile(&run)?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     /// Dumps the dirty pages in this slot onto the writer
     // Inlined into a large caller, this loop runs out of registers and slows down.
     #[inline(never)]
@@ -530,6 +660,14 @@ impl GuestRegionMmapExt {
     /// file sees the same pages.
     pub fn is_shared(&self) -> bool {
         self.inner.flags() & libc::MAP_SHARED != 0
+    }
+
+    /// Whether a page of the region holds data only if its `/proc/self/pagemap` entry says so
+    /// ([`PAGEMAP_SWAPPED`]), as long as no page fault handler serves the region. Not if it is
+    /// mapped from a file (a restored snapshot's, a memfd that a vhost-user backend writes): this
+    /// process may never have mapped a page that holds data. Nor for hugetlbfs memory.
+    fn pagemap_shows_data(&self) -> bool {
+        self.inner.file_offset().is_none() && self.inner.flags() & libc::MAP_HUGETLB == 0
     }
 
     /// Adds a DRAM region which only contains a single plugged slot
@@ -1118,6 +1256,125 @@ pub fn snapshot_file(
     )
 }
 
+/// The bit of a `/proc/PID/pagemap` entry for a page that is mapped.
+const PAGEMAP_PRESENT: u64 = 1 << 63;
+/// The bit of a `/proc/PID/pagemap` entry for a page that is swapped out. Linux sets it for every
+/// other page table entry that is neither present nor empty as well: a page under migration, a
+/// poisoned one (`pte_to_pagemap_entry` and `pagemap_pmd_range_thp`, Linux 6.18). So private
+/// anonymous memory has data only where one of the two bits is set, unlike with mincore, which
+/// counts a swapped-out page as not resident. Two exceptions: in hugetlbfs memory a huge page
+/// under migration has neither bit (`pagemap_hugetlb_range`), and reclaim of `MADV_FREE` memory,
+/// which guest memory never is, may show a huge page as empty for a moment.
+const PAGEMAP_SWAPPED: u64 = 1 << 62;
+
+/// How many pages' states a dump looks up at once. All of a large slot's pagemap entries would
+/// take 2 MiB per GiB.
+const DUMP_WINDOW_PAGES: usize = 4096;
+
+/// What a full snapshot does with a page of guest memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageState {
+    /// Zero, known without reading it.
+    Zero,
+    /// Can be read, to see whether it is zero.
+    Readable,
+    /// The kernel could not make it readable, or cannot tell. Reading it here might raise a SIGBUS
+    /// and end the microVM (no free page in the hugetlbfs pool, an I/O error, a poisoned page), so
+    /// it is taken for data: writing it to the file fails with an error instead.
+    Unreadable,
+}
+
+/// The [`PageState`]s of the `pages` pages of guest memory at host address `addr`.
+///
+/// `pagemap` is `/proc/self/pagemap`, given only where its entries tell which pages hold data
+/// ([`PAGEMAP_SWAPPED`]). A page they show as empty was never written, or was discarded. Reading it
+/// would fault it in, which for a guest that touched little of its memory cost most of the dump.
+fn page_states(
+    pagemap: Option<&File>,
+    addr: usize,
+    pages: usize,
+    page_size: usize,
+) -> Vec<PageState> {
+    let Some(entries) = pagemap.and_then(|file| read_pagemap(file, addr, pages, page_size)) else {
+        return vec![populate_read(addr, pages * page_size); pages];
+    };
+    let mut states: Vec<PageState> = Vec::with_capacity(pages);
+    for run in entries.chunk_by(|a, b| {
+        (a & (PAGEMAP_PRESENT | PAGEMAP_SWAPPED)) == (b & (PAGEMAP_PRESENT | PAGEMAP_SWAPPED))
+    }) {
+        let state = if run[0] & PAGEMAP_PRESENT != 0 {
+            PageState::Readable
+        } else if run[0] & PAGEMAP_SWAPPED != 0 {
+            populate_read(addr + states.len() * page_size, run.len() * page_size)
+        } else {
+            PageState::Zero
+        };
+        states.resize(states.len() + run.len(), state);
+    }
+    states
+}
+
+/// Faults in the `len` bytes of guest memory at host address `addr` for reading, and tells whether
+/// that worked for all of them. It does not on Linux before 5.14, which lacks `MADV_POPULATE_READ`:
+/// zero pages are then written as data.
+fn populate_read(addr: usize, len: usize) -> PageState {
+    loop {
+        // SAFETY: the range is guest memory, which stays mapped. Populating it for reading changes
+        // no contents.
+        let r = unsafe { libc::madvise(addr as *mut c_void, len, libc::MADV_POPULATE_READ) };
+        if r == 0 {
+            return PageState::Readable;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINVAL) => debug!("No MADV_POPULATE_READ for guest memory, writing it all"),
+            // Writing the memory is about to fail with EFAULT, which does not tell why.
+            _ => warn!("Cannot fault in guest memory for a snapshot: {err}"),
+        }
+        return PageState::Unreadable;
+    }
+}
+
+/// Opens `/proc/self/pagemap` (`path`), or returns `None` where that fails, as in the jailer's
+/// chroot, which has no `/proc`: a full snapshot then reads every page.
+fn open_pagemap(path: &str) -> Option<File> {
+    match File::open(path) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            if err.kind() == io::ErrorKind::NotFound {
+                debug!("No {path}, the snapshot reads all guest memory");
+            } else {
+                warn!("Cannot open {path}, the snapshot reads all guest memory: {err}");
+            }
+            None
+        }
+    }
+}
+
+/// The `/proc/self/pagemap` entries of the `pages` pages at host address `addr`, one u64 each, or
+/// `None` if they cannot be read. In one read: Linux before 6.5 could leave out entries of a huge
+/// page that changed meanwhile, which shifts those after it and makes the read short.
+fn read_pagemap(pagemap: &File, addr: usize, pages: usize, page_size: usize) -> Option<Vec<u64>> {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = vec![0u8; pages * 8];
+    match pagemap.read_at(&mut bytes, (addr / page_size * 8) as u64) {
+        Ok(n) if n == bytes.len() => (),
+        result => {
+            warn!("Cannot read /proc/self/pagemap ({result:?}), reading guest memory instead");
+            return None;
+        }
+    }
+    Some(
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|entry| u64::from_ne_bytes(*entry))
+            .collect(),
+    )
+}
+
 /// Marks as dirty the `len` bytes of guest memory mapped at host address `ptr`.
 ///
 /// `[ptr, ptr + len)` must lie within a single region of `mem`, as ranges resolved with
@@ -1167,8 +1424,13 @@ where
     /// Mark memory range as dirty
     fn mark_dirty(&self, addr: GuestAddress, len: usize);
 
-    /// Dumps all contents of GuestMemoryMmap to a writer.
-    fn dump<T: WriteVolatile + std::io::Seek>(&self, writer: &mut T) -> Result<(), MemoryError>;
+    /// Dumps all contents of GuestMemoryMmap to a writer, its all-zero pages as zero ranges
+    /// (holes in a file), so that a snapshot takes as much space as the memory the guest used.
+    fn dump<T: MemoryDumpWriter>(
+        &self,
+        writer: &mut T,
+        untouched_are_zero: bool,
+    ) -> Result<(), MemoryError>;
 
     /// Dumps all pages of GuestMemoryMmap present in `dirty_bitmap` to a writer.
     fn dump_dirty<T: WriteVolatile + std::io::Seek>(
@@ -1273,20 +1535,34 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         }
     }
 
-    /// Dumps all contents of GuestMemoryMmap to a writer.
-    fn dump<T: WriteVolatile + std::io::Seek>(&self, writer: &mut T) -> Result<(), MemoryError> {
-        self.iter()
-            .flat_map(|region| region.slots())
-            .try_for_each(|(mem_slot, plugged)| {
+    /// Dumps all contents of GuestMemoryMmap to a writer, its all-zero pages as zero ranges.
+    /// `untouched_are_zero`: no page fault handler (userfaultfd) serves the memory, so a page of
+    /// anonymous memory never mapped holds zeros.
+    fn dump<T: MemoryDumpWriter>(
+        &self,
+        writer: &mut T,
+        untouched_are_zero: bool,
+    ) -> Result<(), MemoryError> {
+        let page_size = host_page_size();
+        // Without it every page is read: slower, the same contents.
+        let pagemap = untouched_are_zero
+            .then(|| open_pagemap("/proc/self/pagemap"))
+            .flatten();
+        for region in self.iter() {
+            let pagemap = pagemap.as_ref().filter(|_| region.pagemap_shows_data());
+            for (mem_slot, plugged) in region.slots() {
                 if !plugged {
-                    let ilen = i64::try_from(mem_slot.slice.len()).unwrap();
-                    writer.seek(SeekFrom::Current(ilen)).unwrap();
+                    // Not only skipped: the file may hold an earlier snapshot's data there, which
+                    // the guest would see once the slot is plugged.
+                    writer
+                        .zero_range(mem_slot.slice.len() as u64)
+                        .map_err(MemoryError::ZeroRange)?;
                 } else {
-                    writer.write_all_volatile(&mem_slot.slice)?;
+                    mem_slot.dump_sparse(writer, page_size, pagemap)?;
                 }
-                Ok(())
-            })
-            .map_err(MemoryError::WriteMemory)
+            }
+        }
+        Ok(())
     }
 
     /// Dumps all pages of GuestMemoryMmap present in `dirty_bitmap` to a writer.
@@ -1642,7 +1918,7 @@ mod tests {
             guest_memory.write(&vec![value; size], addr).unwrap();
         }
         let mut memory_file = TempFile::new().unwrap().into_file();
-        guest_memory.dump(&mut memory_file).unwrap();
+        guest_memory.dump(&mut memory_file, true).unwrap();
         let mut dumped = Vec::new();
         memory_file.rewind().unwrap();
         memory_file.read_to_end(&mut dumped).unwrap();
@@ -1909,7 +2185,7 @@ mod tests {
 
         // dump the full memory.
         let mut memory_file = TempFile::new().unwrap().into_file();
-        guest_memory.dump(&mut memory_file).unwrap();
+        guest_memory.dump(&mut memory_file, true).unwrap();
 
         let restored_guest_memory = into_region_ext(
             snapshot_file(
@@ -1932,6 +2208,320 @@ mod tests {
             .read(restored_region.as_mut_slice(), region_2_address)
             .unwrap();
         assert_eq!(second_region, restored_region);
+    }
+
+    #[test]
+    fn test_dump_sparse() {
+        let page_size = host_page_size();
+        let pages = 64;
+        let size = pages * page_size;
+        let guest_memory = into_region_ext(
+            anonymous(&[(GuestAddress(0), size)], false, HugePageConfig::None).unwrap(),
+        );
+        // Data in pages 3, 4 and 40 (one byte at its end), zeros elsewhere, the last pages
+        // included: a run of zeros at the end must still reach the file's length.
+        guest_memory
+            .write(
+                &vec![7u8; 2 * page_size],
+                GuestAddress(3 * page_size as u64),
+            )
+            .unwrap();
+        guest_memory
+            .write(&[9u8], GuestAddress((41 * page_size - 1) as u64))
+            .unwrap();
+        let mut expected = vec![0u8; size];
+        expected[3 * page_size..5 * page_size].fill(7);
+        expected[41 * page_size - 1] = 9;
+
+        let read_all = |file: &mut File| {
+            let mut contents = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut contents).unwrap();
+            contents
+        };
+
+        // Into a new, empty file: it ends up as long as the memory, with holes where it is zero.
+        let mut fresh = TempFile::new().unwrap().into_file();
+        guest_memory.dump(&mut fresh, true).unwrap();
+        assert_eq!(fresh.metadata().unwrap().len(), size as u64);
+        assert!(
+            read_all(&mut fresh) == expected,
+            "fresh file differs from the memory"
+        );
+        // Three pages of data; a file system without holes would allocate all 64.
+        assert!(
+            fresh.metadata().unwrap().blocks() * 512 < size as u64 / 2,
+            "zero pages took space: {} blocks",
+            fresh.metadata().unwrap().blocks()
+        );
+
+        // Over a file of the same size full of other data (an earlier snapshot): the zero pages
+        // must read as zeros afterwards, not as what was there.
+        let mut used = TempFile::new().unwrap().into_file();
+        used.write_all(&vec![0xffu8; size]).unwrap();
+        used.rewind().unwrap();
+        guest_memory.dump(&mut used, true).unwrap();
+        assert_eq!(used.metadata().unwrap().len(), size as u64);
+        assert!(
+            read_all(&mut used) == expected,
+            "reused file differs from the memory"
+        );
+    }
+
+    #[test]
+    fn test_dump_sparse_untouched() {
+        let page_size = host_page_size();
+        // Two whole windows of pagemap entries and a partial one.
+        let pages = 2 * DUMP_WINDOW_PAGES + 64;
+        let size = pages * page_size;
+        let read_all = |file: &mut File| {
+            let mut contents = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut contents).unwrap();
+            contents
+        };
+        let pagemap = File::open("/proc/self/pagemap").unwrap();
+        let touched = |memory: &GuestMemoryMmap| {
+            let addr = memory.iter().next().unwrap().as_ptr() as usize;
+            read_pagemap(&pagemap, addr, pages, page_size).unwrap()
+        };
+
+        // Anonymous memory: page 3 written, page 10 only read (the zero page mapped, so present
+        // without data), the rest never touched. Skipping the untouched pages gives the same file
+        // as reading them all, and leaves them untouched.
+        let anon = into_region_ext(
+            anonymous(&[(GuestAddress(0), size)], false, HugePageConfig::None).unwrap(),
+        );
+        anon.write(&vec![7u8; page_size], GuestAddress(3 * page_size as u64))
+            .unwrap();
+        let mut byte = [1u8];
+        anon.read(&mut byte, GuestAddress(10 * page_size as u64))
+            .unwrap();
+        assert_eq!(byte, [0]);
+        let mut expected = vec![0u8; size];
+        expected[3 * page_size..4 * page_size].fill(7);
+        // Data on both sides of a window's end, and in the last page of the next window.
+        for (value, page) in [
+            (1u8, DUMP_WINDOW_PAGES - 1),
+            (2, DUMP_WINDOW_PAGES),
+            (3, 2 * DUMP_WINDOW_PAGES - 1),
+        ] {
+            anon.write(&[value], GuestAddress((page * page_size) as u64))
+                .unwrap();
+            expected[page * page_size] = value;
+        }
+        let mut skipping = TempFile::new().unwrap().into_file();
+        anon.dump(&mut skipping, true).unwrap();
+        assert!(read_all(&mut skipping) == expected, "skipping dump differs");
+        assert_eq!(
+            touched(&anon)[pages - 1] & (PAGEMAP_PRESENT | PAGEMAP_SWAPPED),
+            0
+        );
+        let mut reading = TempFile::new().unwrap().into_file();
+        anon.dump(&mut reading, false).unwrap();
+        assert!(read_all(&mut reading) == expected, "reading dump differs");
+
+        // A private mapping of a file with data in pages this process never touched (a restored
+        // snapshot's memory): those pages are not present, yet must be written.
+        let mut data = TempFile::new().unwrap().into_file();
+        let mut contents = vec![0u8; size];
+        contents[..5 * page_size].fill(5);
+        data.write_all(&contents).unwrap();
+        let file_backed = into_region_ext(
+            snapshot_file(
+                data,
+                &[(GuestAddress(0), size)],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            touched(&file_backed)[0] & (PAGEMAP_PRESENT | PAGEMAP_SWAPPED),
+            0
+        );
+        let mut dumped = TempFile::new().unwrap().into_file();
+        file_backed.dump(&mut dumped, true).unwrap();
+        assert!(
+            read_all(&mut dumped) == contents,
+            "file-backed dump lost data"
+        );
+    }
+
+    #[test]
+    fn test_page_states() {
+        use std::os::unix::fs::FileExt;
+
+        let page_size = host_page_size();
+        let memory = into_region_ext(
+            anonymous(
+                &[(GuestAddress(0), 5 * page_size)],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        let addr = memory.iter().next().unwrap().as_ptr() as usize;
+        // A made-up pagemap: present, empty (with an unrelated bit), twice swapped out, present.
+        let pagemap = TempFile::new().unwrap().into_file();
+        for (page, entry) in [1u64 << 63, 1 << 55, 1 << 62, 1 << 62, 1 << 63]
+            .into_iter()
+            .enumerate()
+        {
+            pagemap
+                .write_all_at(&entry.to_ne_bytes(), ((addr / page_size + page) * 8) as u64)
+                .unwrap();
+        }
+        let mut expected = vec![PageState::Readable; 5];
+        expected[1] = PageState::Zero;
+        assert_eq!(page_states(Some(&pagemap), addr, 5, page_size), expected);
+        // Without a pagemap, or with one that ends early, no page is taken for zero.
+        let all_readable = vec![PageState::Readable; 5];
+        assert_eq!(page_states(None, addr, 5, page_size), all_readable);
+        pagemap
+            .set_len(((addr / page_size + 3) * 8) as u64)
+            .unwrap();
+        assert_eq!(
+            page_states(Some(&pagemap), addr, 5, page_size),
+            all_readable
+        );
+
+        assert!(open_pagemap("/nonexistent/pagemap").is_none());
+    }
+
+    #[test]
+    fn test_pagemap_shows_data() {
+        let regions = [(GuestAddress(0), mib_to_bytes(2))];
+        let shows_data = |regions: Vec<GuestRegionMmap>| {
+            into_region_ext(regions)
+                .iter()
+                .next()
+                .unwrap()
+                .pagemap_shows_data()
+        };
+        for huge_pages in [HugePageConfig::None, HugePageConfig::Transparent] {
+            assert!(shows_data(anonymous(&regions, false, huge_pages).unwrap()));
+        }
+        let mut memfd = MemfdBacking::new(mib_to_bytes(2) as u64, HugePageConfig::None).unwrap();
+        assert!(!shows_data(
+            memfd
+                .allocate(&regions, false, HugePageConfig::None)
+                .unwrap()
+        ));
+        if free_hugepages_2m() < 1 {
+            println!("Not checking hugetlbfs: no free 2 MiB hugepage available");
+            return;
+        }
+        assert!(!shows_data(
+            anonymous(&regions, false, HugePageConfig::Hugetlbfs2M).unwrap()
+        ));
+    }
+
+    #[test]
+    fn test_dump_unreadable_page_fails() {
+        // Pages that cannot be faulted in, here past the end of a file truncated after it was
+        // mapped: the dump must return an error. Reading them would end the process by SIGBUS.
+        let page_size = host_page_size();
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(4 * page_size as u64).unwrap();
+        let memory = into_region_ext(
+            snapshot_file(
+                file.try_clone().unwrap(),
+                &[(GuestAddress(0), 4 * page_size)],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        file.set_len(page_size as u64).unwrap();
+        memory
+            .dump(&mut TempFile::new().unwrap().into_file(), true)
+            .unwrap_err();
+    }
+
+    #[test]
+    fn test_dump_over_own_file() {
+        // A full snapshot into the file the memory is mapped from. The guest zeroed page 1, which
+        // holds data in the file, and wrote page 2; page 3 is zero in the file.
+        let page_size = host_page_size();
+        let size = 4 * page_size;
+        let mut file = TempFile::new().unwrap().into_file();
+        file.write_all(&vec![5u8; 3 * page_size]).unwrap();
+        file.set_len(size as u64).unwrap();
+        let memory = into_region_ext(
+            snapshot_file(
+                file.try_clone().unwrap(),
+                &[(GuestAddress(0), size)],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        memory
+            .write(&vec![0u8; page_size], GuestAddress(page_size as u64))
+            .unwrap();
+        memory
+            .write(&vec![6u8; page_size], GuestAddress(2 * page_size as u64))
+            .unwrap();
+        let mut expected = vec![0u8; size];
+        expected[..page_size].fill(5);
+        expected[2 * page_size..3 * page_size].fill(6);
+
+        file.rewind().unwrap();
+        memory.dump(&mut file, true).unwrap();
+        let mut in_file = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut in_file).unwrap();
+        assert!(in_file == expected, "the file differs");
+        let mut in_memory = vec![0xffu8; size];
+        memory.read(&mut in_memory, GuestAddress(0)).unwrap();
+        assert!(in_memory == expected, "the guest's memory changed");
+    }
+
+    #[test]
+    fn test_write_zeros() {
+        // More than one block of zeros, from the middle of other data.
+        let len = 2 * 65536 + 100;
+        let mut file = TempFile::new().unwrap().into_file();
+        file.write_all(&vec![0xffu8; len + 20]).unwrap();
+        file.seek(SeekFrom::Start(10)).unwrap();
+        write_zeros(&mut file, len as u64).unwrap();
+        assert_eq!(file.stream_position().unwrap(), len as u64 + 10);
+        let mut contents = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut contents).unwrap();
+        assert!(contents == [vec![0xffu8; 10], vec![0; len], vec![0xff; 10]].concat());
+    }
+
+    #[test]
+    fn test_dump_unplugged_slot_over_used_file() {
+        // An unplugged slot reads as zeros in the file afterwards, not as an earlier snapshot's
+        // data.
+        let slot_size = 64 * host_page_size();
+        let region = anonymous(
+            &[(GuestAddress(0), 2 * slot_size)],
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+        let region = GuestRegionMmapExt::hotpluggable_from_mmap_region(region, 0, slot_size);
+        region.plugged.lock().unwrap().set(0, true);
+        let memory = GuestMemoryMmap::from_regions(vec![region]).unwrap();
+        memory
+            .write(&vec![7u8; slot_size], GuestAddress(0))
+            .unwrap();
+
+        let mut file = TempFile::new().unwrap().into_file();
+        file.write_all(&vec![0xffu8; 2 * slot_size]).unwrap();
+        file.rewind().unwrap();
+        memory.dump(&mut file, true).unwrap();
+        let mut contents = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut contents).unwrap();
+        assert!(contents == [vec![7u8; slot_size], vec![0u8; slot_size]].concat());
     }
 
     #[test]
@@ -2098,7 +2688,7 @@ mod tests {
             .unwrap(),
         );
         let mut file = TempFile::new().unwrap().into_file();
-        guest_memory.dump(&mut file).unwrap();
+        guest_memory.dump(&mut file, true).unwrap();
         let diff = |file: &mut File| {
             let dirty_bitmap = guest_memory.take_dirty();
             file.rewind().unwrap();

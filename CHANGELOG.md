@@ -13,7 +13,8 @@ and this project adheres to
 - Added the `ext2` option of `virtio-pmem` devices, which presents a host
   directory to the guest as a read-only ext2 file system whose files are mapped
   from the host, built when the device is created or read from a prebuilt
-  layout. See [Ext2 file systems of host directories](docs/pmem.md#ext2-file-systems-of-host-directories).
+  layout. See
+  [Ext2 file systems of host directories](docs/pmem.md#ext2-file-systems-of-host-directories).
 - Added the `region_size_mib` option of an ext2 `virtio-pmem` device with a
   layout, and the `ext2_layout` field of a pmem override on snapshot load: a
   snapshot of a guest that had not read the file system can be restored with
@@ -25,6 +26,13 @@ and this project adheres to
 - Added the `prefault` option of the machine configuration: ranges of guest RAM
   that Firecracker populates while it sets up a microVM to boot. See
   [Populating Guest Memory Before Boot](docs/prefault.md).
+
+### Changed
+
+- The memory file of a full snapshot leaves the guest memory's all-zero pages
+  out as holes, so it takes as much disk space as the memory the guest has used
+  rather than all of it. Such a file must not be merged onto another one as if
+  it were a diff snapshot, as its holes stand for zeros.
 
 ## [1.19.0]
 

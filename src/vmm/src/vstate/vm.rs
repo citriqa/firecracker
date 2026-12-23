@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -39,7 +39,7 @@ use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
     GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState, GuestRegionMmap,
-    GuestRegionMmapExt, MemoryError,
+    GuestRegionMmapExt, MemoryDumpWriter, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
@@ -684,45 +684,9 @@ impl KvmVm {
         snapshot_type: SnapshotType,
         sync_snapshot_files: bool,
     ) -> Result<(), CreateSnapshotError> {
-        use self::CreateSnapshotError::*;
-
-        // Need to check this here, as we create the file in the line below
-        let file_existed = mem_file_path.exists();
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(mem_file_path)
-            .map_err(|err| MemoryBackingFile("open", err))?;
-
         // Determine what size our total memory area is.
         let mem_size_mib = mem_size_mib(self.guest_memory());
-        let expected_size = mem_size_mib * 1024 * 1024;
-
-        if file_existed {
-            let file_size = file
-                .metadata()
-                .map_err(|e| MemoryBackingFile("get_metadata", e))?
-                .len();
-
-            // Here we only truncate the file if the size mismatches.
-            // - For full snapshots, the entire file's contents will be overwritten anyway. We have
-            //   to avoid truncating here to deal with the edge case where it represents the
-            //   snapshot file from which this very microVM was loaded (as modifying the memory file
-            //   would be reflected in the mmap of the file, meaning a truncate operation would zero
-            //   out guest memory, and thus corrupt the VM).
-            // - For diff snapshots, we want to merge the diff layer directly into the file.
-            if file_size != expected_size {
-                file.set_len(0)
-                    .map_err(|err| MemoryBackingFile("truncate", err))?;
-            }
-        }
-
-        // Set the length of the file to the full size of the memory area.
-        file.set_len(expected_size)
-            .map_err(|e| MemoryBackingFile("set_length", e))?;
-
+        let mut file = SnapshotMemoryFile::open(mem_file_path, mem_size_mib * 1024 * 1024)?;
         self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
     }
 
@@ -747,7 +711,9 @@ impl KvmVm {
 
         match snapshot_type {
             SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
-            SnapshotType::Full => guest_memory.dump(file),
+            // Memory restored through userfaultfd holds pages its handler has not served yet:
+            // never mapped, yet not zero.
+            SnapshotType::Full => guest_memory.dump(file, self.common.uffd.is_none()),
         }
         .map_err(Memory)
         .inspect_err(put_back)?;
@@ -865,13 +831,103 @@ impl KvmVm {
 
 /// A file a memory snapshot is written to. Separate from `File` so tests can inject I/O failures
 /// and guest memory writes during the copy.
-trait MemoryFile: WriteVolatile + Seek + Write {
+trait MemoryFile: MemoryDumpWriter + Write {
     fn sync_all(&self) -> std::io::Result<()>;
 }
 
 impl MemoryFile for File {
     fn sync_all(&self) -> std::io::Result<()> {
         File::sync_all(self)
+    }
+}
+
+/// The memory file of a snapshot, as long as guest memory.
+#[derive(Debug)]
+struct SnapshotMemoryFile {
+    file: File,
+    /// Whether the file started out empty: it was new, or its old contents were truncated. What has
+    /// not been written since is then a hole, so a zero range needs no system call to punch one,
+    /// nor, on a file system that cannot punch holes, zeros written.
+    was_empty: bool,
+}
+
+impl SnapshotMemoryFile {
+    /// Opens the file at `path` for a memory snapshot of `size` bytes, creating it if needed. Keeps
+    /// what is in it only if it has that size already.
+    fn open(path: &Path, size: u64) -> Result<Self, CreateSnapshotError> {
+        use self::CreateSnapshotError::MemoryBackingFile;
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|err| MemoryBackingFile("open", err))?;
+        let file_size = file
+            .metadata()
+            .map_err(|e| MemoryBackingFile("get_metadata", e))?
+            .len();
+
+        // Here we only truncate the file if the size mismatches.
+        // - For full snapshots, the entire file's contents will be overwritten anyway. We have to
+        //   avoid truncating here to deal with the edge case where it represents the snapshot file
+        //   from which this very microVM was loaded (as modifying the memory file would be
+        //   reflected in the mmap of the file, meaning a truncate operation would zero out guest
+        //   memory, and thus corrupt the VM).
+        // - For diff snapshots, we want to merge the diff layer directly into the file.
+        let was_empty = file_size != size;
+        if was_empty {
+            file.set_len(0)
+                .map_err(|err| MemoryBackingFile("truncate", err))?;
+            // Set the length of the file to the full size of the memory area.
+            file.set_len(size)
+                .map_err(|e| MemoryBackingFile("set_length", e))?;
+        }
+        Ok(Self { file, was_empty })
+    }
+}
+
+impl WriteVolatile for SnapshotMemoryFile {
+    fn write_volatile<B: vm_memory::bitmap::BitmapSlice>(
+        &mut self,
+        buf: &vm_memory::VolatileSlice<B>,
+    ) -> Result<usize, vm_memory::VolatileMemoryError> {
+        self.file.write_volatile(buf)
+    }
+}
+
+impl Seek for SnapshotMemoryFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl Write for SnapshotMemoryFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl MemoryDumpWriter for SnapshotMemoryFile {
+    fn zero_range(&mut self, len: u64) -> std::io::Result<()> {
+        if !self.was_empty {
+            return self.file.zero_range(len);
+        }
+        // A dump only moves forward, so nothing has been written from here on.
+        let len = i64::try_from(len)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        self.file.seek(SeekFrom::Current(len))?;
+        Ok(())
+    }
+}
+
+impl MemoryFile for SnapshotMemoryFile {
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.file.sync_all()
     }
 }
 
@@ -998,6 +1054,14 @@ pub(crate) mod tests {
     impl Seek for TestMemoryFile<'_> {
         fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
             self.file.seek(pos)
+        }
+    }
+
+    impl MemoryDumpWriter for TestMemoryFile<'_> {
+        fn zero_range(&mut self, len: u64) -> std::io::Result<()> {
+            // Leaving zeros out is part of writing the memory: it fails as writes do.
+            self.check("write")?;
+            self.file.zero_range(len)
         }
     }
 
@@ -1142,6 +1206,80 @@ pub(crate) mod tests {
 
         let dram = vm.guest_memory().iter().next().unwrap();
         assert!(dram.bitmap().dirty_at(page_size));
+    }
+
+    #[test]
+    fn test_snapshot_memory_over_existing_file() {
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::Bytes;
+
+        // The second page is written, the others are zero.
+        let page_size = host_page_size();
+        let size = mib_to_bytes(1);
+        let vm = setup_vm_with_memory(size);
+        vm.guest_memory()
+            .write(&vec![7; page_size], GuestAddress(page_size as u64))
+            .unwrap();
+        let mut expected = vec![0; size];
+        expected[page_size..2 * page_size].fill(7);
+
+        // No file, an empty one, a shorter, a longer and one of the same size full of other data.
+        for old_size in [
+            None,
+            Some(0),
+            Some(size - page_size),
+            Some(size + page_size),
+            Some(size),
+        ] {
+            let file = TempFile::new().unwrap();
+            match old_size {
+                None => std::fs::remove_file(file.as_path()).unwrap(),
+                Some(old_size) => {
+                    std::fs::write(file.as_path(), vec![0xff_u8; old_size]).unwrap();
+                }
+            }
+            vm.snapshot_memory_to_path(file.as_path(), SnapshotType::Full, false)
+                .unwrap();
+            assert!(
+                std::fs::read(file.as_path()).unwrap() == expected,
+                "over a file of {old_size:?} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn test_full_snapshot_reads_untouched_uffd_memory() {
+        use vmm_sys_util::tempfile::TempFile;
+
+        // Memory served by a page fault handler may hold data in pages never touched, so a full
+        // snapshot must read those. Here nothing serves it: reading maps the zero page.
+        let page_size = host_page_size();
+        let is_present = |vm: &KvmVm| {
+            use std::os::unix::fs::FileExt;
+            let addr = vm.guest_memory().iter().next().unwrap().as_ptr() as usize;
+            let mut entry = [0u8; 8];
+            File::open("/proc/self/pagemap")
+                .unwrap()
+                .read_exact_at(&mut entry, (addr / page_size * 8) as u64)
+                .unwrap();
+            u64::from_ne_bytes(entry) >> 63 == 1
+        };
+        let mut vm = setup_vm_with_memory(mib_to_bytes(1));
+        let mut file = TempFile::new().unwrap().into_file();
+        vm.snapshot_memory_to_file(&mut file, SnapshotType::Full, false)
+            .unwrap();
+        assert!(!is_present(&vm));
+
+        let uffd = userfaultfd::UffdBuilder::new()
+            .user_mode_only(false)
+            .create()
+            .unwrap();
+        vm.set_uffd(Some(uffd));
+        file.rewind().unwrap();
+        vm.snapshot_memory_to_file(&mut file, SnapshotType::Full, false)
+            .unwrap();
+        assert!(is_present(&vm));
     }
 
     // Auxiliary function being used throughout the tests.
