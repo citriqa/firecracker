@@ -1282,6 +1282,8 @@ class Microvm:
         if self.memory_monitor:
             # Notify monitor that this is a restored VM
             self.memory_monitor.set_threshold_for_restored_vm()
+            if self.uffd_handler is None:
+                self.memory_monitor.guest_mem_file = jailed_snapshot.mem.stat()
             self.memory_monitor.start()
 
         # This is not a "wait for boot", but rather a "VM still works after restoration"

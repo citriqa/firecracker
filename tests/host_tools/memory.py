@@ -70,6 +70,10 @@ class MemoryMonitor(Thread):
         # Start with booted threshold by default
         self.threshold = threshold_booted
         self.vcpu_overhead = self.VCPU_OVERHEAD
+        # The stat of the memory file that a VM restored with the `File` backend
+        # maps. Its guest memory is split into many mappings where the file has
+        # holes, so their sizes do not tell it.
+        self.guest_mem_file = None
         self._exceeded = None
         self._period_s = period_s
         self._should_stop = False
@@ -117,20 +121,27 @@ class MemoryMonitor(Thread):
         def skip(start, end):
             return self.is_guest_mem(end - start, guest_mem_bytes)
 
+        def sample():
+            return rss.sample(
+                skip,
+                skip_path=b"nitro_enclaves",
+                skip_guest_mem_file=self.guest_mem_file,
+            )
+
         try:
             while not self._should_stop:
                 try:
                     # Nitro Enclave device mappings (donated guest RAM, device
                     # memory buffers, info page) are enclave memory, not VMM
                     # overhead.
-                    mem_total = rss.sample(skip, skip_path=b"nitro_enclaves")
+                    mem_total = sample()
                 except (FileNotFoundError, ProcessLookupError):
                     return
                 if self.upper_memory_limit() < mem_total:
                     # A region mapped over its PROT_NONE reservation between the
                     # maps and pagemap reads is counted against the reservation.
                     # A genuine excess survives a fresh sample.
-                    mem_total = rss.sample(skip, skip_path=b"nitro_enclaves")
+                    mem_total = sample()
                 self._current_rss = mem_total
                 if self.upper_memory_limit() < mem_total:
                     self._exceeded = ps

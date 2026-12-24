@@ -86,10 +86,11 @@ microVMs. When loading a snapshot, instead of loading at resume time the full
 contents from file to memory, Firecracker creates a
 [MAP_PRIVATE mapping](http://man7.org/linux/man-pages/man2/mmap.2.html) of the
 memory file, resulting in runtime on-demand loading of memory pages. Any
-subsequent memory writes go to a copy-on-write anonymous memory mapping. This
-has the advantage of very fast snapshot loading times, but comes with the cost
-of having to keep the guest memory file around for the entire lifetime of the
-resumed microVM.
+subsequent memory writes go to a copy-on-write anonymous memory mapping. The
+file's larger holes, which stand for zero pages, are anonymous memory from the
+start. Mapping the file has the advantage of very fast snapshot loading times,
+but comes with the cost of having to keep the guest memory file around for the
+entire lifetime of the resumed microVM.
 
 ### Snapshot files management
 
@@ -621,10 +622,12 @@ files are sparse, but can grow to the full size of guest memory:
 - On a host kernel before 5.14, a full snapshot leaves zero pages out only of
   the `anonymous` guest memory of a booted microVM without hugetlbfs pages, and
   only with access to `/proc/self/pagemap`, so not under the jailer.
-- On tmpfs, a microVM restored from the file fills a hole when it first accesses
-  that page. If the tmpfs has no space left, the access fails, which ends the
-  microVM. A full snapshot of that microVM fills every hole, and fails if there
-  is no space left.
+- A microVM restored from the file with the `File` backend gets anonymous memory
+  for the file's holes of 64 KiB and more (the 1024 largest, if there are more),
+  so using them leaves the file as it is. On tmpfs, the microVM fills a page of
+  the other holes when it first accesses it. If the tmpfs has no space left, the
+  access fails, which ends the microVM. A full snapshot of that microVM fills
+  all of the other holes, and fails if there is no space left.
 
 Firecracker integrators **must** ensure that the provisioned disk space is
 sufficient for normal operation of their service as well as during failure

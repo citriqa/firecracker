@@ -523,7 +523,8 @@ your scenario.
   guest that inflates the balloon with many non-contiguous pages can push the
   process to the host's `vm.max_map_count` limit, at which point Firecracker
   panics and the microVM stops. With the default limit of 65530, this takes
-  about 32K non-contiguous 4 KiB pages, or roughly 128 MiB. Free page hinting
+  about 32K non-contiguous 4 KiB pages, or roughly 128 MiB; the restore itself
+  uses up to about 2000 mappings for the memory file's holes. Free page hinting
   and reporting usually discard ranges of 2 MiB or more, so they are far less
   likely to reach the limit. To avoid this, restore balloon-enabled microVMs
   with the `Uffd` backend, or raise `vm.max_map_count` on the host. Raising the

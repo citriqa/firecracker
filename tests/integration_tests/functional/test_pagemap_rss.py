@@ -7,7 +7,12 @@ import mmap
 import os
 from pathlib import Path
 
-from host_tools.pagemap import PAGE_SIZE, ProcessRss, _resident_pages
+from host_tools.pagemap import (
+    PAGE_SIZE,
+    ProcessRss,
+    _resident_pages,
+    guest_memory_mappings,
+)
 
 THP_PMD_SIZE = Path("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
 
@@ -23,6 +28,46 @@ def test_resident_pages(monkeypatch):
     data = b"".join(entry.to_bytes(8, "little") for entry in entries)
     assert _resident_pages(b"") == 0
     assert _resident_pages(data) == 3  # PFNs 43, 1023 and 1536.
+
+
+def test_guest_memory_mappings():
+    """Find guest memory mapped from a memory file with anonymous memory over its holes."""
+    # Two regions, of 6 and 2 pages of the file, each starting or ending with a hole, and
+    # with anonymous memory of something else right after the second.
+    maps = b"""\
+01000-02000 rw-p 00000000 00:00 0
+10000-11000 rw-p 00000000 00:00 0
+11000-12000 rw-p 00001000 00:2a 77                       /jail/mem.src
+12000-15000 ---p 00000000 00:00 0
+15000-16000 rw-p 00005000 00:2a 77                       /jail/mem.src
+18000-19000 rw-p 00000000 00:00 0
+20000-21000 rw-p 00006000 00:2a 77                       /jail/mem.src
+21000-22000 rw-p 00000000 00:00 0
+22000-24000 r--p 00000000 00:00 0
+24000-25000 rw-p 00000000 00:2a 78                       /jail/other
+25000-26000 rw-p 00000000 00:00 0                        [heap]
+""".splitlines()
+    assert guest_memory_mappings(maps, 77, 0x8000) == {
+        (0x10000, 0x11000),
+        (0x11000, 0x12000),
+        (0x12000, 0x15000),
+        (0x15000, 0x16000),
+        (0x20000, 0x21000),
+        (0x21000, 0x22000),
+    }
+    assert guest_memory_mappings(maps, 79, 0x8000) == set()
+
+    # The second region right below the first, as mmap places it, and other memory below.
+    maps = b"""\
+08000-10000 rw-p 00000000 00:00 0
+10000-12000 rw-p 00006000 00:2a 77                       /jail/mem.src
+12000-18000 rw-p 00000000 00:2a 77                       /jail/mem.src
+18000-19000 rw-p 00000000 00:00 0
+""".splitlines()
+    assert guest_memory_mappings(maps, 77, 0x8000) == {
+        (0x10000, 0x12000),
+        (0x12000, 0x18000),
+    }
 
 
 def map_private(length, fileno=-1):

@@ -26,6 +26,7 @@ pub use vm_memory::{
 use vm_memory::{
     GuestMemoryBackend, GuestMemoryError, GuestMemoryRegionBytes, VolatileSlice, WriteVolatile,
 };
+use vmm_sys_util::seek_hole::SeekHole;
 
 use crate::arch::host_page_size;
 use crate::logger::{debug, error, warn};
@@ -945,12 +946,8 @@ impl GuestRegionMmapExt {
         // file only drops any anonymous pages in range, but subsequent accesses would read
         // whatever page is stored on the backing file. Mmapping anonymous pages ensures
         // it's zeroed.
-        // Keep MAP_NORESERVE to match the flags the region was created with (see `create`).
-        // Without it the replacement is subject to overcommit accounting and can fail with
-        // ENOMEM, by which point MAP_FIXED has already unmapped the range.
         // TODO: this does not re-apply the region's madvise flags, so it would drop the
-        // MADV_HUGEPAGE hint on a THP + file-restore VM. That combination is unsupported
-        // today; revisit if it becomes supported.
+        // MADV_HUGEPAGE hint on a THP + file-restore VM.
         //
         // Map each intersecting slot directly to its final protection: fully unplugged
         // slots get PROT_NONE, plugged (or mixed) slots stay PROT_READ | PROT_WRITE. This
@@ -977,24 +974,13 @@ impl GuestRegionMmapExt {
                 libc::PROT_NONE
             };
             // SAFETY: [start, end) is clamped to this slot, so `host` and the length are
-            // within the region's existing mapping. MAP_FIXED replaces exactly that range.
-            let ret = unsafe {
-                libc::mmap(
-                    host.cast(),
-                    u64_to_usize(end - start),
-                    prot,
-                    libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                )
-            };
+            // within the region's existing mapping, page-aligned as `discard_range` checked. Guest
+            // memory is accessed through raw pointers and volatile slices only, never references.
+            let ret = unsafe { map_anonymous_over(host.cast(), u64_to_usize(end - start), prot) };
             // MAP_FIXED has already unmapped the old range, so a failure here cannot be
             // recovered from.
-            if ret == libc::MAP_FAILED {
-                panic!(
-                    "discard_range: mmap failed: {:?}",
-                    std::io::Error::last_os_error()
-                );
+            if let Err(err) = ret {
+                panic!("discard_range: mmap failed: {err:?}");
             }
         }
         Ok(())
@@ -1149,18 +1135,18 @@ fn memory_region_from_range(
         file_offset,
         track_dirty_pages,
     )?;
-    // SAFETY: The referenced memory was just mapped.
-    let ret = unsafe {
-        libc::madvise(
-            guest_memory.as_ptr().cast(),
-            guest_memory.size(),
-            madvise_flags,
-        )
-    };
+    advise_region(&guest_memory, madvise_flags)?;
+    Ok(guest_memory)
+}
+
+/// Gives the kernel advice on a whole region, one that keeps its contents.
+fn advise_region(region: &GuestRegionMmap, madvise_flags: libc::c_int) -> Result<(), MemoryError> {
+    // SAFETY: The range is the region's mapping.
+    let ret = unsafe { libc::madvise(region.as_ptr().cast(), region.size(), madvise_flags) };
     if ret != 0 {
         return Err(MemoryError::Madvise(io::Error::last_os_error()));
     }
-    Ok(guest_memory)
+    Ok(())
 }
 
 /// Creates a GuestMemoryMmap from raw regions.
@@ -1239,21 +1225,131 @@ impl MemfdBacking {
     }
 }
 
+/// How many holes of a snapshot's memory file [`snapshot_file`] maps anonymous memory over, the
+/// largest ones. Each adds up to two mappings to the process, which may have 65530 by default
+/// (`vm.max_map_count`), and a guest that used its memory in scattered pages can leave more holes
+/// than that.
+const MAX_ANONYMOUS_HOLES: usize = 1024;
+
+/// The size in bytes from which a hole of a snapshot's memory file gets anonymous memory. Mapping
+/// one takes about 1 us, and most holes are of a few pages, so together save little memory: in a
+/// snapshot of an idle 256 MiB guest, 196 of 226 holes were smaller, 2 MiB in total.
+const MIN_ANONYMOUS_HOLE: u64 = 64 * 1024;
+
 /// Creates a GuestMemoryMmap given a `file` containing the data
 /// and a `state` containing mapping information.
+///
+/// The file's holes from [`MIN_ANONYMOUS_HOLE`] on, up to [`MAX_ANONYMOUS_HOLES`] of them, get
+/// anonymous memory. In a mapping of the file, the guest's first access to a page of a hole makes a
+/// page in the file's page cache, which on tmpfs stays and takes memory for as long as the file is
+/// in use, beside the guest's own copy once it writes. The regions are the file's in every other
+/// respect, so code that handles memory with a [`FileOffset`] applies to all of it.
 pub fn snapshot_file(
-    file: File,
+    mut file: File,
     regions: &[(GuestAddress, usize)],
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
 ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
-    memory_regions_from_ranges_file_backed(
+    // Without anonymous memory over its holes, the file's mapping holds the same contents.
+    let mut holes = file_holes(&mut file, MIN_ANONYMOUS_HOLE).unwrap_or_else(|err| {
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            debug!("The memory file cannot tell its holes, as a block device: mapping all of it");
+        } else {
+            warn!("Cannot find the memory file's holes, mapping all of it: {err}");
+        }
+        Vec::new()
+    });
+    if holes.len() > MAX_ANONYMOUS_HOLES {
+        holes.sort_unstable_by_key(|hole| std::cmp::Reverse(hole.end - hole.start));
+        holes.truncate(MAX_ANONYMOUS_HOLES);
+    }
+    let guest_memory = memory_regions_from_ranges_file_backed(
         regions,
         libc::MAP_PRIVATE,
         FileOffset::new(file, 0),
         track_dirty_pages,
-        huge_pages.madvise_flags(),
-    )
+        // Advice does not carry over to memory mapped over the region, so it follows below.
+        libc::MADV_NORMAL,
+    )?;
+    for region in &guest_memory {
+        for hole in &holes {
+            map_anonymous_over_hole(region, hole)?;
+        }
+        advise_region(region, huge_pages.madvise_flags())?;
+    }
+    Ok(guest_memory)
+}
+
+/// The holes of `file` of at least `min_size` bytes, in order. A file system without support for
+/// holes takes the whole file for data; a block device fails with `EINVAL`.
+fn file_holes(file: &mut File, min_size: u64) -> io::Result<Vec<Range<u64>>> {
+    let mut holes = Vec::new();
+    let mut position = 0;
+    // The end of the file counts as the start of a hole; from there on, the result is `None`.
+    while let Some(start) = file.seek_hole(position)? {
+        let end = match file.seek_data(start)? {
+            Some(data) => data,
+            None => file.seek(SeekFrom::End(0))?,
+        };
+        if end.saturating_sub(start) >= min_size {
+            holes.push(start..end);
+        }
+        position = end;
+    }
+    Ok(holes)
+}
+
+/// Maps anonymous memory over the whole pages of `region`, mapped privately from a file, that lie
+/// in `hole`, a range of that file.
+fn map_anonymous_over_hole(region: &GuestRegionMmap, hole: &Range<u64>) -> Result<(), MemoryError> {
+    let region_start = region
+        .file_offset()
+        .expect("the region is mapped from a file")
+        .start();
+    let within_region = |offset: u64| offset.saturating_sub(region_start).min(region.len());
+    let page_size = host_page_size();
+    let start = align_up!(u64_to_usize(within_region(hole.start)), page_size);
+    let end = align_down!(u64_to_usize(within_region(hole.end)), page_size);
+    if start >= end {
+        return Ok(());
+    }
+    // SAFETY: `start` and `end` are page-aligned offsets into the region's mapping. It was just
+    // made, so nothing refers to its contents, which are zeros in this range either way.
+    unsafe {
+        map_anonymous_over(
+            region.as_ptr().add(start).cast(),
+            end - start,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )
+    }
+    .map_err(|err| MemoryError::MmapRegionError(MmapRegionError::Mmap(err)))
+}
+
+/// Maps new anonymous memory, which reads as zeros, over the `len` bytes of guest memory at host
+/// address `addr`. If that fails, they may be left unmapped.
+///
+/// # Safety
+///
+/// The range must be page-aligned and lie within a mapping of guest memory, and its contents, which
+/// are lost, must be the caller's to discard: no reference into the range may exist.
+unsafe fn map_anonymous_over(addr: *mut c_void, len: usize, prot: libc::c_int) -> io::Result<()> {
+    // MAP_NORESERVE as for all guest memory: without it the new memory is subject to overcommit
+    // accounting and can fail with ENOMEM.
+    // SAFETY: MAP_FIXED replaces exactly the range, which the caller vouches for.
+    let ret = unsafe {
+        libc::mmap(
+            addr,
+            len,
+            prot,
+            libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if ret == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The bit of a `/proc/PID/pagemap` entry for a page that is mapped.
@@ -1831,6 +1927,262 @@ mod tests {
         let regions = vec![(GuestAddress(0), 2 * page_size)];
         let result = snapshot_file(file, &regions, false, HugePageConfig::None);
         assert!(matches!(result.unwrap_err(), MemoryError::OffsetTooLarge));
+    }
+
+    #[test]
+    fn test_file_holes() {
+        let page_size = host_page_size() as u64;
+        // A memfd is a tmpfs file, whose holes are exactly the pages never written.
+        let holes_of = |pages: u64, data: &[u64]| {
+            let mut file = create_memfd(pages * page_size, None).unwrap().into_file();
+            for page in data {
+                file.write_all_at(&[1], page * page_size).unwrap();
+            }
+            file_holes(&mut file, 1)
+                .unwrap()
+                .iter()
+                .map(|hole| (hole.start / page_size, hole.end / page_size))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(holes_of(0, &[]), []);
+        assert_eq!(holes_of(3, &[]), [(0, 3)]);
+        assert_eq!(holes_of(3, &[0, 1, 2]), []);
+        assert_eq!(holes_of(6, &[1, 2, 4]), [(0, 1), (3, 4), (5, 6)]);
+        assert_eq!(holes_of(4, &[0, 3]), [(1, 3)]);
+
+        // A file that refuses to seek to a hole, as a block device does.
+        let mut file = File::open("/proc/self/maps").unwrap();
+        assert_eq!(
+            file_holes(&mut file, 1).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_snapshot_file_holes() {
+        let block = u64_to_usize(MIN_ANONYMOUS_HOLE);
+        let block_addr = |index: usize| GuestAddress((index * block) as u64);
+        // Blocks 1, 2 and 6 hold data. The second region starts within a hole.
+        let blocks = 9;
+        let mut expected = vec![0u8; blocks * block];
+        expected[block..3 * block].fill(5);
+        expected[6 * block..7 * block].fill(6);
+        let regions = [(block_addr(0), 4 * block), (block_addr(4), 5 * block)];
+        let file = create_memfd((blocks * block) as u64, None)
+            .unwrap()
+            .into_file();
+        for index in [1, 2, 6] {
+            let range = index * block..(index + 1) * block;
+            file.write_all_at(&expected[range.clone()], range.start as u64)
+                .unwrap();
+        }
+        let file_blocks = || file.metadata().unwrap().blocks();
+        let size_before = file_blocks();
+        let restore = || {
+            into_region_ext(
+                snapshot_file(
+                    file.try_clone().unwrap(),
+                    &regions,
+                    false,
+                    HugePageConfig::None,
+                )
+                .unwrap(),
+            )
+        };
+        let contents = |memory: &GuestMemoryMmap| {
+            let mut contents = vec![0xffu8; blocks * block];
+            for (addr, size) in regions {
+                let start = u64_to_usize(addr.raw_value());
+                memory
+                    .read_slice(&mut contents[start..start + size], addr)
+                    .unwrap();
+            }
+            contents
+        };
+        let dump = |memory: &GuestMemoryMmap| {
+            let mut dumped = TempFile::new().unwrap().into_file();
+            memory.dump(&mut dumped, true).unwrap();
+            let mut in_file = Vec::new();
+            dumped.rewind().unwrap();
+            dumped.read_to_end(&mut in_file).unwrap();
+            in_file
+        };
+
+        // A full snapshot of memory that this process never touched keeps the file's data.
+        let memory = restore();
+        assert!(memory.iter().all(|region| !region.pagemap_shows_data()));
+        assert!(dump(&memory) == expected, "the snapshot lost data");
+        assert!(contents(&memory) == expected, "the memory differs");
+        // Freed blocks read as zeros, whether they were data of the file, which must not come back,
+        // or a hole.
+        memory.write_slice(&[7], block_addr(3)).unwrap();
+        memory.discard_range(block_addr(1), 3 * block).unwrap();
+        memory.write_slice(&[8], block_addr(8)).unwrap();
+        let mut changed = expected.clone();
+        changed[block..4 * block].fill(0);
+        changed[8 * block] = 8;
+        assert!(contents(&memory) == changed, "discarded blocks differ");
+        assert!(dump(&memory) == changed, "the second snapshot differs");
+        // Another microVM of the same file sees none of that.
+        let other = restore();
+        assert!(contents(&other) == expected, "the file changed");
+        for index in 0..blocks {
+            other.write_slice(&[9], block_addr(index)).unwrap();
+        }
+        // Reads and writes of the holes made no pages in the file.
+        assert_eq!(file_blocks(), size_before);
+
+        // A full snapshot into the file that the memory is mapped from.
+        drop(other);
+        let mut own_file = file.try_clone().unwrap();
+        own_file.rewind().unwrap();
+        memory.dump(&mut own_file, true).unwrap();
+        assert!(contents(&memory) == changed, "the snapshot changed memory");
+        let mut in_file = vec![0xffu8; blocks * block];
+        file.read_exact_at(&mut in_file, 0).unwrap();
+        assert!(in_file == changed, "the snapshot over its own file differs");
+    }
+
+    #[test]
+    fn test_snapshot_file_holes_unaligned() {
+        // The ends of a hole that are no page boundaries, as in a file system with smaller blocks:
+        // the pages there hold data.
+        let page_size = host_page_size();
+        let half = page_size as u64 / 2;
+        let file = create_memfd(4 * page_size as u64, None)
+            .unwrap()
+            .into_file();
+        file.write_all_at(&vec![3u8; 4 * page_size], 0).unwrap();
+        let regions = snapshot_file(
+            file,
+            &[(GuestAddress(0), 4 * page_size)],
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        map_anonymous_over_hole(&regions[0], &(half..half + 3 * page_size as u64)).unwrap();
+        // Within one page: nothing to map.
+        map_anonymous_over_hole(&regions[0], &(half..half + 1)).unwrap();
+        let memory = into_region_ext(regions);
+        let mut contents = vec![0u8; 4 * page_size];
+        memory.read_slice(&mut contents, GuestAddress(0)).unwrap();
+        let mut expected = vec![3u8; 4 * page_size];
+        expected[page_size..3 * page_size].fill(0);
+        assert!(contents == expected);
+    }
+
+    #[test]
+    fn test_snapshot_file_small_hole() {
+        // A hole one page smaller than those that get anonymous memory, and one just large enough,
+        // each followed by a page of data.
+        let page_size = host_page_size() as u64;
+        let small = MIN_ANONYMOUS_HOLE - page_size;
+        let large_start = small + page_size;
+        let size = large_start + MIN_ANONYMOUS_HOLE + page_size;
+        let file = create_memfd(size, None).unwrap().into_file();
+        file.write_all_at(&[1], small).unwrap();
+        file.write_all_at(&[1], size - page_size).unwrap();
+        let memory = into_region_ext(
+            snapshot_file(
+                file.try_clone().unwrap(),
+                &[(GuestAddress(0), u64_to_usize(size))],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        let file_blocks = || file.metadata().unwrap().blocks();
+        let before = file_blocks();
+        memory.write_slice(&[2], GuestAddress(large_start)).unwrap();
+        assert_eq!(file_blocks(), before);
+        // With 64 KiB pages there is no smaller hole: this writes to data.
+        let grown = if small == 0 { 0 } else { page_size / 512 };
+        memory.write_slice(&[2], GuestAddress(0)).unwrap();
+        assert_eq!(file_blocks(), before + grown);
+    }
+
+    #[test]
+    fn test_snapshot_file_many_holes() {
+        // More holes than get anonymous memory, each followed by a page of data. They are of the
+        // same size but for the last, which is larger and so gets it.
+        let page_size = host_page_size() as u64;
+        let left_to_file = 10;
+        let holes = (MAX_ANONYMOUS_HOLES + left_to_file) as u64;
+        let stride = MIN_ANONYMOUS_HOLE + page_size;
+        let size = holes * stride + page_size;
+        let file = create_memfd(size, None).unwrap().into_file();
+        for hole in 1..holes {
+            file.write_all_at(&[1], hole * stride - page_size).unwrap();
+        }
+        let file_blocks = || file.metadata().unwrap().blocks();
+        let memory = into_region_ext(
+            snapshot_file(
+                file.try_clone().unwrap(),
+                &[(GuestAddress(0), u64_to_usize(size))],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        let before = file_blocks();
+        memory
+            .write_slice(&[2], GuestAddress((holes - 1) * stride))
+            .unwrap();
+        assert_eq!(file_blocks(), before);
+        for hole in 0..holes {
+            memory
+                .write_slice(&[2], GuestAddress(hole * stride))
+                .unwrap();
+        }
+        assert_eq!(
+            file_blocks() - before,
+            left_to_file as u64 * (page_size / 512)
+        );
+        for hole in 1..holes {
+            let mut data = [0];
+            memory
+                .read_slice(&mut data, GuestAddress(hole * stride - page_size))
+                .unwrap();
+            assert_eq!(data, [1]);
+        }
+    }
+
+    #[test]
+    fn test_snapshot_file_holes_huge_page_advice() {
+        // Transparent huge pages are advised for the memory over holes as well.
+        let size = mib_to_bytes(4);
+        let file = create_memfd(size as u64, None).unwrap().into_file();
+        file.write_all_at(&[1], 0).unwrap();
+        for (huge_pages, advised) in [
+            (HugePageConfig::None, false),
+            (HugePageConfig::Transparent, true),
+        ] {
+            let regions = snapshot_file(
+                file.try_clone().unwrap(),
+                &[(GuestAddress(0), size)],
+                false,
+                huge_pages,
+            )
+            .unwrap();
+            let hole = regions[0].as_ptr() as usize + mib_to_bytes(2);
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut in_mapping = false;
+            let mut flags = None;
+            for line in smaps.lines() {
+                let range = line.split(' ').next().unwrap().split_once('-');
+                if let Some((Ok(start), Ok(end))) = range.map(|(start, end)| {
+                    (
+                        usize::from_str_radix(start, 16),
+                        usize::from_str_radix(end, 16),
+                    )
+                }) {
+                    in_mapping = (start..end).contains(&hole);
+                } else if in_mapping && line.starts_with("VmFlags:") {
+                    flags = Some(line.split(' ').any(|flag| flag == "hg"));
+                }
+            }
+            assert_eq!(flags, Some(advised));
+        }
     }
 
     #[test]
@@ -2420,10 +2772,11 @@ mod tests {
     #[test]
     fn test_dump_unreadable_page_fails() {
         // Pages that cannot be faulted in, here past the end of a file truncated after it was
-        // mapped: the dump must return an error. Reading them would end the process by SIGBUS.
+        // mapped: the dump must return an error. Reading them would end the process by SIGBUS. The
+        // file holds data, as a hole would not be mapped from it.
         let page_size = host_page_size();
         let file = TempFile::new().unwrap().into_file();
-        file.set_len(4 * page_size as u64).unwrap();
+        file.write_all_at(&vec![1u8; 4 * page_size], 0).unwrap();
         let memory = into_region_ext(
             snapshot_file(
                 file.try_clone().unwrap(),

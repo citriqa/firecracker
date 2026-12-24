@@ -33,6 +33,10 @@ and this project adheres to
   out as holes, so it takes as much disk space as the memory the guest has used
   rather than all of it. Such a file must not be merged onto another one as if
   it were a diff snapshot, as its holes stand for zeros.
+- A microVM restored with the `File` backend gets anonymous memory for the
+  memory file's holes of 64 KiB and more (the 1024 largest, if there are more),
+  rather than a mapping of them. On tmpfs, its accesses to them no longer make
+  the file grow.
 
 ## [1.19.0]
 

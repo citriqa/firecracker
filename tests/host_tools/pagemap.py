@@ -94,6 +94,58 @@ def _resident_pages(entries):
     return int(pfn.size - np.count_nonzero(zero_page))
 
 
+def guest_memory_mappings(maps, inode, size):
+    """Return the (start, end) of each mapping of guest memory in a microVM restored from
+    the memory file with this inode number and size, given the lines of /proc/<pid>/maps.
+
+    Firecracker maps anonymous memory over the file's holes. So these are the file's
+    mappings, and the unnamed anonymous ones that adjoin them, directly or through each
+    other, and lie where their guest memory region has a hole. Other memory may adjoin a
+    region as well, and is not part of it. Where one region ends in the file and the next
+    starts is only known to within the hole there, if there is one.
+    """
+    # Unbroken runs of such mappings, each with the regions the file's mappings in it
+    # belong to. A region is known by the address its mapping would give the file's start.
+    runs = []
+    run_end = None
+    # The part of the file that each region's mappings of it span.
+    spans = {}
+    for line in maps:
+        fields = line.split()
+        start, end = (int(addr, 16) for addr in fields[0].split(b"-"))
+        # The inode number alone: btrfs shows another device here than stat does.
+        is_file = int(fields[4]) == inode
+        if not is_file and len(fields) > 5:
+            continue
+        if start != run_end:
+            runs.append(([], set()))
+        run_end = end
+        mappings, regions = runs[-1]
+        mappings.append((start, end))
+        if is_file:
+            offset = int(fields[2], 16)
+            region = start - offset
+            regions.add(region)
+            first, last = spans.get(region, (offset, 0))
+            spans[region] = min(first, offset), max(last, offset + end - start)
+
+    # A region reaches at most to its neighbours' data in the file.
+    limits = {}
+    in_file = sorted(spans, key=spans.get)
+    for i, region in enumerate(in_file):
+        first = spans[in_file[i - 1]][1] if i > 0 else 0
+        last = spans[in_file[i + 1]][0] if i + 1 < len(in_file) else size
+        limits[region] = region + first, region + last
+    return {
+        (start, end)
+        for mappings, regions in runs
+        for start, end in mappings
+        if any(
+            start < limits[region][1] and end > limits[region][0] for region in regions
+        )
+    }
+
+
 class ProcessRss:
     """Sample the resident size of a process's mappings through pagemap."""
 
@@ -106,17 +158,28 @@ class ProcessRss:
         """Release the pagemap file descriptor."""
         os.close(self._pagemap)
 
-    def sample(self, skip=None, skip_path=None):
+    def sample(self, skip=None, skip_path=None, skip_guest_mem_file=None):
         """Return the resident bytes of the mappings for which `skip(start, end)` is false.
 
-        Mappings whose maps line contains `skip_path` (bytes) are skipped too.
+        Mappings whose maps line contains `skip_path` (bytes) are skipped too, and those that
+        `guest_memory_mappings` finds for the memory file with the stat `skip_guest_mem_file`.
         """
         entries = []
-        for line in self._maps.read_bytes().splitlines():
+        maps = self._maps.read_bytes().splitlines()
+        guest_memory = (
+            guest_memory_mappings(
+                maps, skip_guest_mem_file.st_ino, skip_guest_mem_file.st_size
+            )
+            if skip_guest_mem_file
+            else ()
+        )
+        for line in maps:
             fields = line.split()
             start, end = (int(addr, 16) for addr in fields[0].split(b"-"))
             # [vsyscall] lies above the address range pagemap covers
             if fields[-1] == b"[vsyscall]" or (skip and skip(start, end)):
+                continue
+            if (start, end) in guest_memory:
                 continue
             if skip_path and skip_path in line:
                 continue

@@ -971,7 +971,7 @@ pub(crate) mod tests {
     use std::assert_matches;
     use std::sync::atomic::Ordering;
 
-    use vm_memory::GuestAddress;
+    use vm_memory::{Bytes, GuestAddress};
 
     use super::*;
     use crate::arch;
@@ -1334,6 +1334,33 @@ pub(crate) mod tests {
             .unwrap();
         vm.register_dram_memory_regions(gm).unwrap();
         assert!(!vm.vhost_user_memory_shareable());
+    }
+
+    #[test]
+    fn test_resident_pages_of_snapshot_file() {
+        // A diff snapshot without dirty page tracking, of memory restored from a file with a hole
+        // in its second MiB: it has the page written there, and none of the hole's others.
+        let page_size = host_page_size();
+        let size = mib_to_bytes(2);
+        let hole = mib_to_bytes(1);
+        let mut file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        std::io::Write::write_all(&mut file, &vec![1u8; hole]).unwrap();
+        file.set_len(size as u64).unwrap();
+        let regions = [(GuestAddress(0), size)];
+        let memory =
+            crate::vstate::memory::snapshot_file(file, &regions, false, HugePageConfig::None)
+                .unwrap();
+        let mut vm = setup_vm();
+        vm.register_dram_memory_regions(memory).unwrap();
+        let written = hole / page_size + 3;
+        vm.guest_memory()
+            .write_slice(&[1], GuestAddress((written * page_size) as u64))
+            .unwrap();
+        let resident = vm.resident_pages().unwrap();
+        let in_hole: Vec<usize> = (hole / page_size..size / page_size)
+            .filter(|page| (resident[0][page / 64] >> (page % 64)) & 1 != 0)
+            .collect();
+        assert_eq!(in_hole, [written]);
     }
 
     #[test]

@@ -77,6 +77,12 @@ Explicit `2M` hugetlbfs pages require a page fault handler (`Uffd` or
 `Transparent` is accepted with UFFD, although UFFD may limit the effectiveness
 of transparent huge pages.
 
+With file-backed restore, the guest's first write to memory from the file copies
+one base page. The file's larger holes are anonymous memory, which can get
+transparent huge pages: with `Transparent`, or with `None` if the host's policy
+is `always`. The guest's first write to such a hole can then take 2 MiB of host
+memory instead of a base page.
+
 When restoring snapshots via UFFD, Firecracker will send the configured page
 size (in bytes) for each memory region as part of the initial handshake, as
 described in our documentation on
