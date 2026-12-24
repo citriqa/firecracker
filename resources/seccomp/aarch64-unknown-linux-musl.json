@@ -2180,7 +2180,7 @@
             },
             {
                 "syscall": "ppoll",
-                "comment": "Waits for faults and the start of the background mapping (musl's poll)"
+                "comment": "Waits for faults and to be stopped (musl's poll)"
             },
             {
                 "syscall": "close",
@@ -2278,7 +2278,7 @@
             },
             {
                 "syscall": "exit",
-                "comment": "The thread ends once every file is mapped"
+                "comment": "The thread ends when the device is dropped"
             },
             {
                 "syscall": "exit_group",

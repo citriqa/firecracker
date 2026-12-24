@@ -38,7 +38,6 @@ use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::pmem::device::{Pmem, PmemReserved};
-use crate::devices::virtio::pmem::ext2_dir::{Ext2Mapper, Ext2MapperStart};
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 #[cfg(feature = "gdb")]
@@ -280,7 +279,6 @@ pub fn build_microvm_for_boot(
         .into_iter()
         .map(PmemReserved::map_files)
         .collect::<Result<Vec<_>, _>>()?;
-    let mapper_starts = ext2_mapper_starts(&pmem_devices);
     let guest_memory = kvm_vm.guest_memory();
     let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;
     let entry_point = kernel_load.finish()?;
@@ -445,7 +443,6 @@ pub fn build_microvm_for_boot(
                 .clone(),
         )
         .map_err(VmmError::VcpuStart)?;
-    mapper_starts.iter().for_each(Ext2MapperStart::start);
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
 
     #[cfg(feature = "gdb")]
@@ -652,7 +649,6 @@ pub fn build_microvm_from_snapshot(
         .map(PmemReserved::map_files)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| DeviceManagerPersistError::PmemRestore(e.into()))?;
-    let mapper_starts = ext2_mapper_starts(&pmem_devices);
     // Populates while the rest is restored; joined before the vCPUs start. Not earlier: mapping
     // the pmem devices' files takes the `mmap_lock` many times, and would wait for the populating
     // each time.
@@ -766,7 +762,6 @@ pub fn build_microvm_from_snapshot(
             .ok_or(BuildMicrovmFromSnapshotError::MissingVcpuSeccompFilters)?
             .clone(),
     )?;
-    mapper_starts.iter().for_each(Ext2MapperStart::start);
 
     let vmm = Arc::new(Mutex::new(vmm));
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
@@ -1019,16 +1014,6 @@ impl Drop for KernelLoad {
             let _ = thread.join();
         }
     }
-}
-
-/// The start handles of the pmem devices' background mapping, to start once the vCPU threads run
-/// (see `Ext2MapperStart`).
-fn ext2_mapper_starts(devices: &[Pmem]) -> Vec<Ext2MapperStart> {
-    devices
-        .iter()
-        .filter_map(|pmem| pmem.mmap.ext2_mapper.as_ref())
-        .map(Ext2Mapper::start_handle)
-        .collect()
 }
 
 fn attach_pmem_devices(

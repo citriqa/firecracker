@@ -193,23 +193,30 @@ of the [`ext2` crate](https://github.com/citriqa/crosvm-ext2):
 
 The files are mapped lazily: the region is registered with a userfaultfd when
 the device is created, and a thread of its own (seccomp category
-`pmem_mapper`) maps a file the guest accesses at once and, from when the vCPU
-threads run, every file in the background, so that its mappings do not delay
-the microVM's setup. Once every
-file is mapped, the thread ends. The userfaultfd must see KVM's accesses to the
+`pmem_mapper`) maps each file when the guest first accesses it, at any time
+until the microVM ends. The userfaultfd must see KVM's accesses to the
 region, which needs read and write access to `/dev/userfaultfd` (or, where that
 device does not exist, `CAP_SYS_PTRACE` or the `vm.unprivileged_userfaultfd`
 sysctl); without it, or without a `pmem_mapper` filter in a custom seccomp
 filter file, every file is mapped before the microVM runs. If a file cannot be
-mapped once the microVM runs (it was removed after the layout was built),
-Firecracker panics: the guest's access to it could never complete.
+mapped once the microVM runs (it was removed, for example), Firecracker panics:
+the guest's access to it could never complete.
+
+So everything the file system contains must stay in place and unchanged below
+`path_on_host` until the microVM ends, also when the file system was built at
+start. Firecracker does not check this when it opens a file: in place of a file
+replaced before the guest first read it, the guest reads the new one's data
+under the old one's metadata, and an access past the end of a shorter one ends
+the microVM.
 
 The files are opened one by one as they are mapped and closed right after, so a
 directory may hold more files than the open-file limit allows. They are opened
 with `openat2` from `path_on_host`, so that no path of a layout leads out of the
-directory or through a symlink; a layout written by `mklayout` has no such path. Each mapping is
-one memory mapping of the Firecracker process: a directory with more files than
-`vm.max_map_count` allows (65530 by default) cannot be mapped.
+directory or through a symlink; a layout written by `mklayout` has no such path.
+The number of memory mappings of the Firecracker process is limited by
+`vm.max_map_count` (65530 by default). A file mapped amid ones that are not
+takes two, as it splits the region's reservation, so a guest that reads about
+32,000 scattered files can reach the limit, which ends the microVM as above.
 
 A microVM with an ext2 device built at start cannot be snapshotted: a restore
 would build the file system again, and its metadata could differ from what the
