@@ -1506,6 +1506,7 @@ mod tests {
                 drive_overrides: vec![],
                 pmem_overrides: vec![],
                 clock_realtime: false,
+                mem_prefault: None,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             },
         )));

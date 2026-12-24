@@ -377,6 +377,8 @@ pub enum RestoreFromSnapshotError {
     File(#[from] SnapshotStateFromFileError),
     /// Invalid snapshot state: {0}
     Invalid(#[from] SnapShotStateSanityCheckError),
+    /// Guest memory can only be populated before the microVM runs (`mem_prefault`) with the `File` backend.
+    PrefaultWithoutFile,
     /// Failed to load guest memory: {0}
     GuestMemory(#[from] RestoreFromSnapshotGuestMemoryError),
     /// Failed to build microVM from snapshot: {0}
@@ -402,6 +404,12 @@ pub fn restore_from_snapshot(
     params: &LoadSnapshotParams,
     vm_resources: &mut VmResources,
 ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+    // With the other backends a page fault handler decides what guest memory holds and when, and
+    // the restore would wait for it.
+    if params.mem_prefault.is_some() && params.mem_backend.backend_type != MemBackendType::File {
+        return Err(RestoreFromSnapshotError::PrefaultWithoutFile);
+    }
+
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
     match &mut microvm_state.device_states.virtio_state {
         VirtioDevicesState::Mmio(devices) => apply_device_overrides(devices, params)?,
@@ -443,8 +451,8 @@ pub fn restore_from_snapshot(
             huge_pages: Some(params.huge_pages.resolve(microvm_state.vm_info.huge_pages)),
             pcie_hotplug_ports: Some(microvm_state.vm_info.pcie_hotplug_ports),
             mem_backend: Some(None),
-            // A restored microVM's RAM comes from the snapshot: nothing is populated before it
-            // runs, and the configuration says so.
+            // The ranges of a boot. What a restore populates is `params.mem_prefault`, which is
+            // part of the request, not of the machine configuration.
             prefault: Some(Vec::new()),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -503,6 +511,7 @@ pub fn restore_from_snapshot(
         uffd,
         seccomp_filters,
         vm_resources,
+        params.mem_prefault.as_ref(),
         params.clock_realtime,
         params.resume_vm,
     )
@@ -870,6 +879,7 @@ mod tests {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }
     }

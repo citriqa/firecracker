@@ -485,6 +485,10 @@ hugetlbfs pages require the `Uffd` or `SharedMemfd` backend, so combining `2M`
 with `File` returns an error. With `Uffd`, the effectiveness of transparent huge
 pages may be limited.
 
+With the `File` backend, the `mem_prefault` field lists guest memory to populate
+before the microVM runs, as described in
+[Populating Guest Memory](../prefault.md#when-loading-a-snapshot).
+
 When relying on the OS to handle page faults, the command below is also
 accepted. Note that `mem_file_path` field is currently under the deprecation
 policy. `mem_file_path` and `mem_backend` are mutually exclusive, therefore

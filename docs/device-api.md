@@ -122,6 +122,7 @@ specification:
 |                           | vsock_override           |    O     |       O        |      O       |        O         |     O      |    **R**     |     O      |      O      |     O      |       O        |
 |                           | drive_overrides          |    O     |       O        |    **R**     |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | pmem_overrides           |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+|                           | mem_prefault             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 | `Logger`                  | level                    |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | log_path                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | show_level               |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
@@ -136,6 +137,8 @@ specification:
 |                           | pcie_hotplug_ports       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | mem_backend              |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | prefault                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
+| `MemPrefault`             | write                    |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
+|                           | read                     |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 | `PrefaultRange`           | start_kib                |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | size_kib                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 | `MemoryBackend`           | backend_type             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |

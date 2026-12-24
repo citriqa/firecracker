@@ -1926,7 +1926,29 @@ definitions:
           start. Each range must lie within guest RAM. Populated memory stays
           allocated until the guest frees it and reports it (free page
           reporting of a balloon device). An empty list removes the ranges.
-          Not applied when restoring a snapshot.
+          Not applied when restoring a snapshot, see `mem_prefault` of
+          `PUT /snapshot/load`.
+
+  MemPrefault:
+    type: object
+    description: >-
+      Ranges of guest memory to populate while a snapshot is loaded, before the
+      microVM runs, so that the guest's first accesses to them do not fault
+      into the host. Each range must lie within guest RAM.
+    properties:
+      write:
+        type: array
+        items:
+          $ref: "#/definitions/PrefaultRange"
+        description: >-
+          Ranges the guest writes to. Their pages are copied from the memory
+          file, and can count as dirty with `track_dirty_pages`.
+      read:
+        type: array
+        items:
+          $ref: "#/definitions/PrefaultRange"
+        description: >-
+          Ranges the guest only reads. The memory file's pages are mapped.
 
   PrefaultRange:
     type: object
@@ -2313,6 +2335,11 @@ definitions:
           elapsed since the snapshot was taken. When false (default), kvmclock resumes
           from where it was at snapshot time. This option may be extended to other clock
           sources and CPU architectures in the future."
+      mem_prefault:
+        $ref: "#/definitions/MemPrefault"
+        description:
+          Guest memory to populate before the microVM runs. Only valid with a
+          `File` memory backend.
       huge_pages:
         type: string
         enum:

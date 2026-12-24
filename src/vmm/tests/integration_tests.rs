@@ -5,7 +5,7 @@
 
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use vmm::arch::aarch64::regs::{Aarch64RegisterVec, KVM_REG_ARM_TIMER_CNT, TCR_EL
 use vmm::arch::host_page_size;
 #[cfg(target_arch = "x86_64")]
 use vmm::arch::x86_64::generated::msr_index::{MSR_CSTAR, MSR_LSTAR, MSR_STAR};
-use vmm::builder::build_and_boot_microvm;
+use vmm::builder::{BuildMicrovmFromSnapshotError, build_and_boot_microvm};
 use vmm::devices::virtio::block::CacheType;
 use vmm::persist::{
     GuestMemoryFromFileError, MicrovmState, MicrovmStateError, RestoreFromSnapshotError,
@@ -35,10 +35,12 @@ use vmm::vmm_config::balloon::BalloonDeviceConfig;
 use vmm::vmm_config::boot_source::BootSourceConfig;
 use vmm::vmm_config::drive::BlockDeviceConfig;
 use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
-use vmm::vmm_config::machine_config::{HugePageConfig, MachineConfig, MachineConfigUpdate};
+use vmm::vmm_config::machine_config::{
+    HugePageConfig, MachineConfig, MachineConfigUpdate, PrefaultRange,
+};
 use vmm::vmm_config::net::NetworkInterfaceConfig;
 use vmm::vmm_config::snapshot::{
-    CreateSnapshotParams, LoadSnapshotParams, MemBackendConfig, MemBackendType,
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendConfig, MemBackendType, MemPrefaultConfig,
     SnapshotLoadHugePageConfig, SnapshotType,
 };
 use vmm::vmm_config::vsock::VsockDeviceConfig;
@@ -46,6 +48,7 @@ use vmm::vstate::memory::test_utils::into_region_ext;
 use vmm::vstate::memory::{
     Bytes, GuestAddress, GuestMemoryExtension, GuestMemoryRegion, MemfdBacking,
 };
+use vmm::vstate::prefault::PrefaultError;
 use vmm::{DumpCpuConfigError, EventManager, FcExitCode, Vmm};
 use vmm_sys_util::tempfile::TempFile;
 
@@ -386,6 +389,7 @@ fn verify_load_snapshot(
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages,
         }))
         .unwrap();
@@ -539,6 +543,7 @@ fn load_paused_microvm(
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }))
         .unwrap();
@@ -716,6 +721,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         }))
         .unwrap_err();
@@ -728,6 +734,154 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             ))
         ))
     ));
+}
+
+/// Loads a snapshot with `mem_prefault`, without resuming the microVM.
+fn load_with_prefault(
+    snapshot_file: &TempFile,
+    mem_backend: MemBackendConfig,
+    track_dirty_pages: bool,
+    mem_prefault: MemPrefaultConfig,
+) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+    let mut event_manager = EventManager::new().unwrap();
+    let empty_seccomp_filters = get_empty_filters();
+    let mut vm_resources = VmResources::default();
+    let mut preboot_api_controller = PrebootApiController::new(
+        &empty_seccomp_filters,
+        InstanceInfo::default(),
+        &mut vm_resources,
+        &mut event_manager,
+    );
+    let result = preboot_api_controller.handle_preboot_request(VmmAction::LoadSnapshot(
+        LoadSnapshotParams {
+            snapshot_path: snapshot_file.as_path().to_path_buf(),
+            mem_backend,
+            track_dirty_pages,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: None,
+            drive_overrides: vec![],
+            pmem_overrides: vec![],
+            clock_realtime: false,
+            mem_prefault: Some(mem_prefault),
+            huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        },
+    ));
+    match result {
+        Ok(_) => Ok(preboot_api_controller.built_vmm.take().unwrap()),
+        Err(VmmActionError::LoadSnapshot(LoadSnapshotError::RestoreFromSnapshot(err))) => Err(err),
+        Err(err) => panic!("{err}"),
+    }
+}
+
+/// How many of the `len` bytes' pages of guest memory from `start` on are mapped in this process.
+fn present_pages(vmm: &Arc<Mutex<Vmm>>, start: u64, len: usize) -> usize {
+    let vmm = vmm.lock().unwrap();
+    let addr = vmm
+        .vm
+        .as_kvm()
+        .unwrap()
+        .guest_memory()
+        .get_host_address(GuestAddress(start))
+        .unwrap() as usize;
+    let page = host_page_size();
+    let mut entries = vec![0u8; len / page * 8];
+    std::fs::File::open("/proc/self/pagemap")
+        .unwrap()
+        .read_exact_at(&mut entries, (addr / page * 8) as u64)
+        .unwrap();
+    let (entries, _) = entries.as_chunks();
+    // Bit 63: present.
+    entries
+        .iter()
+        .filter(|entry| u64::from_ne_bytes(**entry) >> 63 != 0)
+        .count()
+}
+
+#[test]
+fn test_load_snapshot_with_prefault() {
+    const MIB: usize = 1 << 20;
+    let (snapshot_file, memory_file) = verify_create_snapshot(false, false, false);
+    snapshot_file.as_file().seek(SeekFrom::Start(0)).unwrap();
+    let microvm_state: MicrovmState = Snapshot::load(&mut snapshot_file.as_file()).unwrap().data;
+    let ram_start = microvm_state.vm_state.memory.regions[0].base_address;
+    // A range of whole MiB, counted from the start of guest RAM.
+    let range = |start_mib: u64, size_mib: u64| PrefaultRange {
+        start_kib: ram_start / 1024 + start_mib * 1024,
+        size_kib: size_mib * 1024,
+    };
+    let backend = |backend_type| MemBackendConfig {
+        backend_path: memory_file.as_path().to_path_buf(),
+        backend_type,
+    };
+
+    for track_dirty_pages in [false, true] {
+        let vmm = load_with_prefault(
+            &snapshot_file,
+            backend(MemBackendType::File),
+            track_dirty_pages,
+            MemPrefaultConfig {
+                write: vec![range(0, 1), range(4, 2)],
+                read: vec![range(1, 1)],
+            },
+        )
+        .unwrap();
+        let pages = MIB / host_page_size();
+        assert_eq!(present_pages(&vmm, ram_start, 2 * MIB), 2 * pages);
+        assert_eq!(
+            present_pages(&vmm, ram_start + (4 << 20), 2 * MIB),
+            2 * pages
+        );
+
+        // KVM has mapped them too: it logs a page as dirty when it maps it writable. (Not on
+        // arm64, where it maps pages read-only ahead of a write while it logs.)
+        #[cfg(target_arch = "x86_64")]
+        if track_dirty_pages {
+            let vmm = vmm.lock().unwrap();
+            let vm = vmm.vm.as_kvm().unwrap();
+            let capability = u64::from(kvm_bindings::KVM_CAP_PRE_FAULT_MEMORY);
+            if vm.kvm().fd.check_extension_raw(capability) != 0 {
+                let dirty = &vm.take_dirty_bitmap().unwrap()[0];
+                let is_dirty = |page: usize| dirty[page / 64] & (1 << (page % 64)) != 0;
+                assert!((0..pages).chain(4 * pages..6 * pages).all(is_dirty));
+                assert!(!(pages..2 * pages).any(is_dirty));
+            }
+        }
+        vmm.lock().unwrap().stop(FcExitCode::Ok);
+    }
+
+    // A range outside guest memory, in either list.
+    let outside = range(1 << 20, 1);
+    for (write, read) in [(vec![outside], vec![]), (vec![], vec![outside])] {
+        let error = load_with_prefault(
+            &snapshot_file,
+            backend(MemBackendType::File),
+            false,
+            MemPrefaultConfig { write, read },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            RestoreFromSnapshotError::Build(BuildMicrovmFromSnapshotError::Prefault(
+                PrefaultError::InvalidRange(range)
+            )) if range == outside
+        ));
+    }
+
+    // A page fault handler's memory.
+    for backend_type in [MemBackendType::Uffd, MemBackendType::SharedMemfd] {
+        let error = load_with_prefault(
+            &snapshot_file,
+            backend(backend_type),
+            false,
+            MemPrefaultConfig::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            RestoreFromSnapshotError::PrefaultWithoutFile
+        ));
+    }
 }
 
 #[test]
@@ -791,6 +945,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         drive_overrides: vec![],
         pmem_overrides: vec![],
         clock_realtime: false,
+        mem_prefault: None,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
     });
     let err = preboot_api_controller.handle_preboot_request(req);

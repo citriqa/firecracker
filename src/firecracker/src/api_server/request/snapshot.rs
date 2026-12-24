@@ -114,6 +114,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
         drive_overrides: snapshot_config.drive_overrides,
         pmem_overrides: snapshot_config.pmem_overrides,
         clock_realtime: snapshot_config.clock_realtime,
+        mem_prefault: snapshot_config.mem_prefault,
         huge_pages: snapshot_config.huge_pages,
     };
 
@@ -130,9 +131,10 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
 
 #[cfg(test)]
 mod tests {
+    use vmm::vmm_config::machine_config::PrefaultRange;
     use vmm::vmm_config::snapshot::{
-        DriveOverride, MemBackendConfig, MemBackendType, NetworkOverride, PmemOverride,
-        SnapshotLoadHugePageConfig,
+        DriveOverride, MemBackendConfig, MemBackendType, MemPrefaultConfig, NetworkOverride,
+        PmemOverride, SnapshotLoadHugePageConfig,
     };
 
     use super::*;
@@ -219,6 +221,7 @@ mod tests {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -254,6 +257,7 @@ mod tests {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -290,6 +294,7 @@ mod tests {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -324,6 +329,7 @@ mod tests {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -362,6 +368,7 @@ mod tests {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -437,12 +444,79 @@ mod tests {
                 },
             ],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
         assert_eq!(
             vmm_action_from_request(parsed_request),
             VmmAction::LoadSnapshot(expected_config)
+        );
+
+        let body = r#"{
+            "snapshot_path": "foo",
+            "mem_backend": {
+                "backend_path": "bar",
+                "backend_type": "File"
+            },
+            "mem_prefault": {
+                "write": [
+                    { "start_kib": 0, "size_kib": 16 },
+                    { "start_kib": 64, "size_kib": 4 }
+                ],
+                "read": [{ "start_kib": 16, "size_kib": 48 }]
+            }
+        }"#;
+        let expected_config = LoadSnapshotParams {
+            snapshot_path: PathBuf::from("foo"),
+            mem_backend: MemBackendConfig {
+                backend_path: PathBuf::from("bar"),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: None,
+            drive_overrides: vec![],
+            pmem_overrides: vec![],
+            clock_realtime: false,
+            mem_prefault: Some(MemPrefaultConfig {
+                write: vec![
+                    PrefaultRange {
+                        start_kib: 0,
+                        size_kib: 16,
+                    },
+                    PrefaultRange {
+                        start_kib: 64,
+                        size_kib: 4,
+                    },
+                ],
+                read: vec![PrefaultRange {
+                    start_kib: 16,
+                    size_kib: 48,
+                }],
+            }),
+            huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        };
+        let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
+        assert_eq!(
+            vmm_action_from_request(parsed_request),
+            VmmAction::LoadSnapshot(expected_config)
+        );
+
+        let body = r#"{
+            "snapshot_path": "foo",
+            "mem_backend": {
+                "backend_path": "bar",
+                "backend_type": "File"
+            },
+            "mem_prefault": { "execute": [] }
+        }"#;
+        assert!(
+            parse_put_snapshot(&Body::new(body), Some("load"))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `execute`")
         );
 
         let body = r#"{
@@ -463,6 +537,7 @@ mod tests {
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
+            mem_prefault: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();

@@ -44,9 +44,7 @@ use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 #[cfg(feature = "gdb")]
 use crate::gdb;
 use crate::initrd::{InitrdConfig, InitrdError};
-use crate::logger::debug;
-#[cfg(target_arch = "aarch64")]
-use crate::logger::warn;
+use crate::logger::{debug, warn};
 use crate::mem_backend::Handshake;
 use crate::persist::{MicrovmState, MicrovmStateError};
 use crate::resources::{ResourcesError, VmResources};
@@ -60,10 +58,10 @@ use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
-use crate::vmm_config::snapshot::MemBackendType;
+use crate::vmm_config::snapshot::{MemBackendType, MemPrefaultConfig};
 use crate::vstate::kvm::{Kvm, KvmError};
 use crate::vstate::memory::{GuestMemoryMmap, GuestRegionMmap};
-use crate::vstate::prefault::Prefault;
+use crate::vstate::prefault::{Prefault, map_for_guest};
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
@@ -229,7 +227,11 @@ pub fn build_microvm_for_boot(
     let mut vm = KvmVm::new(kvm)?;
     vm.register_dram_memory_regions(guest_memory)?;
     // Populates while the rest is set up; joined before the vCPUs start.
-    let prefault = Prefault::start(vm.guest_memory(), &vm_resources.machine_config.prefault)?;
+    let prefault = Prefault::start(
+        vm.guest_memory(),
+        &vm_resources.machine_config.prefault,
+        &[],
+    )?;
     // Loads into guest RAM while the VM is set up; joined before the vCPUs are created (see
     // `KernelLoad`).
     let kernel_load = KernelLoad::start(&boot_config.kernel_file, vm.guest_memory())?;
@@ -538,6 +540,8 @@ pub enum BuildMicrovmFromSnapshotError {
     RestoreVcpus(#[from] VcpuError),
     /// Failed to restore devices: {0}
     RestoreDevices(#[from] DeviceManagerPersistError),
+    /// Cannot populate guest RAM: {0}
+    Prefault(#[from] crate::vstate::prefault::PrefaultError),
     /// clock_realtime is not supported on aarch64.
     UnsupportedClockRealtime,
 }
@@ -611,6 +615,7 @@ pub fn build_microvm_from_snapshot(
     uffd: Option<Uffd>,
     seccomp_filters: &BpfThreadMap,
     vm_resources: &mut VmResources,
+    mem_prefault: Option<&MemPrefaultConfig>,
     clock_realtime: bool,
     resume_vm: bool,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
@@ -648,6 +653,12 @@ pub fn build_microvm_from_snapshot(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| DeviceManagerPersistError::PmemRestore(e.into()))?;
     let mapper_starts = ext2_mapper_starts(&pmem_devices);
+    // Populates while the rest is restored; joined before the vCPUs start. Not earlier: mapping
+    // the pmem devices' files takes the `mmap_lock` many times, and would wait for the populating
+    // each time.
+    let prefault = mem_prefault
+        .map(|ranges| Prefault::start(kvm_vm.guest_memory(), &ranges.write, &ranges.read))
+        .transpose()?;
 
     // All memslots are registered by now, see `create_vcpus`.
     let mut vcpus = kvm_vm
@@ -733,6 +744,19 @@ pub fn build_microvm_from_snapshot(
         device_manager,
         can_create_diff_snapshots: true,
     };
+
+    // The guest's RAM is populated before it runs, so that the two never compete. KVM's mappings
+    // of it need a vCPU whose state is restored, and only make sense if all of it is populated.
+    if let (Some(ranges), Some(prefault)) = (mem_prefault, prefault)
+        && prefault.join()
+        && let Err(err) = map_for_guest(
+            &kvm_vm.kvm().fd,
+            &vcpus[0].kvm_vcpu.fd,
+            ranges.write.iter().chain(&ranges.read),
+        )
+    {
+        warn!("KVM cannot map populated guest RAM, the guest faults on it instead: {err}");
+    }
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
     kvm_vm.start_vcpus(

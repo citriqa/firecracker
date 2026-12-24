@@ -25,7 +25,11 @@ and this project adheres to
   serve the region.
 - Added the `prefault` option of the machine configuration: ranges of guest RAM
   that Firecracker populates while it sets up a microVM to boot. See
-  [Populating Guest Memory Before Boot](docs/prefault.md).
+  [Populating Guest Memory](docs/prefault.md#before-boot).
+- Added the `mem_prefault` field to the `PUT /snapshot/load` API: ranges of
+  guest memory that Firecracker copies or maps from the memory file before the
+  microVM runs. See
+  [When loading a snapshot](docs/prefault.md#when-loading-a-snapshot).
 
 ### Changed
 

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 /// For crates that depend on `vmm` we export.
 use serde::{Deserialize, Serialize};
 
-use super::machine_config::HugePageConfig;
+use super::machine_config::{HugePageConfig, PrefaultRange};
 
 /// The snapshot type options that are available when
 /// creating a new snapshot.
@@ -132,6 +132,19 @@ impl SnapshotLoadHugePageConfig {
     }
 }
 
+/// Ranges of guest memory to populate while a snapshot is loaded, before the microVM runs: what
+/// the guest is known to access soon after it resumes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemPrefaultConfig {
+    /// Ranges the guest writes to. Their pages are copied from the memory file.
+    #[serde(default)]
+    pub write: Vec<PrefaultRange>,
+    /// Ranges the guest only reads. The memory file's pages are mapped.
+    #[serde(default)]
+    pub read: Vec<PrefaultRange>,
+}
+
 /// Stores the configuration that will be used for loading a snapshot.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoadSnapshotParams {
@@ -157,6 +170,8 @@ pub struct LoadSnapshotParams {
     /// advancing kvmclock by the wall-clock time elapsed since the snapshot was taken. When false
     /// (default), kvmclock resumes from where it was at snapshot time.
     pub clock_realtime: bool,
+    /// Guest memory to populate before the microVM runs. Only valid with a `File` backend.
+    pub mem_prefault: Option<MemPrefaultConfig>,
     /// Selects the huge-page configuration to use for the restored microVM.
     pub huge_pages: SnapshotLoadHugePageConfig,
 }
@@ -200,6 +215,9 @@ pub struct LoadSnapshotConfig {
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore.
     #[serde(default)]
     pub clock_realtime: bool,
+    /// Guest memory to populate before the microVM runs. Only valid with a `File` backend.
+    #[serde(default)]
+    pub mem_prefault: Option<MemPrefaultConfig>,
     /// Selects the huge-page configuration to use for the restored microVM.
     #[serde(default)]
     pub huge_pages: SnapshotLoadHugePageConfig,
