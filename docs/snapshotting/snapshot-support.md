@@ -489,6 +489,17 @@ With the `File` backend, the `mem_prefault` field lists guest memory to populate
 before the microVM runs, as described in
 [Populating Guest Memory](../prefault.md#when-loading-a-snapshot).
 
+On x86_64, the `vcpu_count` field restores only that many of the snapshot's
+vCPUs, from the first on, which is faster than restoring all of them. The others
+do not exist in the restored microVM. Its guest still lists them as offline CPUs,
+as they are part of the snapshot, but cannot bring them online: Linux gives up
+after 10 seconds. This lets one snapshot serve microVMs of different sizes: boot
+with as many vCPUs as the largest needs and `maxcpus=1` on the kernel command
+line, take the snapshot, and bring the restored vCPUs online in the guest. The
+load fails if the snapshot has fewer vCPUs than that, if the guest has ever
+started one of those left out, or if the snapshot's machine has SMT enabled and
+the number is odd and above 1.
+
 When relying on the OS to handle page faults, the command below is also
 accepted. Note that `mem_file_path` field is currently under the deprecation
 policy. `mem_file_path` and `mem_backend` are mutually exclusive, therefore

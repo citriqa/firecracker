@@ -11,6 +11,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::utils::Version;
+#[cfg(target_arch = "x86_64")]
+use kvm_bindings::KVM_MP_STATE_UNINITIALIZED;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
 
@@ -379,6 +381,8 @@ pub enum RestoreFromSnapshotError {
     Invalid(#[from] SnapShotStateSanityCheckError),
     /// Guest memory can only be populated before the microVM runs (`mem_prefault`) with the `File` backend.
     PrefaultWithoutFile,
+    /// Cannot restore only some of the vCPUs: {0}
+    VcpuCount(#[from] RestoreVcpuCountError),
     /// Failed to load guest memory: {0}
     GuestMemory(#[from] RestoreFromSnapshotGuestMemoryError),
     /// Failed to build microVM from snapshot: {0}
@@ -394,6 +398,54 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     Uffd(#[from] GuestMemoryFromUffdError),
     /// Error creating guest memory from a shared memfd: {0}
     SharedMemfd(GuestMemoryFromUffdError),
+}
+
+/// Error type for [`keep_first_vcpus`].
+#[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
+pub enum RestoreVcpuCountError {
+    /// Only supported on x86_64.
+    UnsupportedArch,
+    /// {requested} vCPUs requested, but the snapshot has {saved}, and at least one is needed.
+    OutOfRange {
+        /// The number of vCPUs the request names.
+        requested: u16,
+        /// The number of vCPUs in the snapshot.
+        saved: usize,
+    },
+    /// The guest has started vCPU {0}.
+    Started(usize),
+}
+
+/// Drops the states of all vCPUs but the first `count`, which then do not exist in the restored
+/// microVM. Refuses if the guest has ever started one of them, as it may count on it.
+#[cfg(target_arch = "x86_64")]
+fn keep_first_vcpus(
+    vcpu_states: &mut Vec<VcpuState>,
+    count: u16,
+) -> Result<(), RestoreVcpuCountError> {
+    let kept = usize::from(count);
+    if kept == 0 || kept > vcpu_states.len() {
+        return Err(RestoreVcpuCountError::OutOfRange {
+            requested: count,
+            saved: vcpu_states.len(),
+        });
+    }
+    // KVM leaves this state at the vCPU's first INIT, and nothing but userspace brings it back.
+    let started = vcpu_states[kept..]
+        .iter()
+        .position(|state| state.mp_state.mp_state != KVM_MP_STATE_UNINITIALIZED);
+    if let Some(started) = started {
+        return Err(RestoreVcpuCountError::Started(kept + started));
+    }
+    vcpu_states.truncate(kept);
+    Ok(())
+}
+
+/// Not supported: the GIC's addresses follow from the number of vCPUs, so with fewer it would not be
+/// where the guest found it at boot.
+#[cfg(target_arch = "aarch64")]
+fn keep_first_vcpus(_: &mut Vec<VcpuState>, _: u16) -> Result<(), RestoreVcpuCountError> {
+    Err(RestoreVcpuCountError::UnsupportedArch)
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
@@ -414,6 +466,10 @@ pub fn restore_from_snapshot(
     match &mut microvm_state.device_states.virtio_state {
         VirtioDevicesState::Mmio(devices) => apply_device_overrides(devices, params)?,
         VirtioDevicesState::Pci(pci) => apply_device_overrides(&mut pci.virtio_devices, params)?,
+    }
+
+    if let Some(count) = params.vcpu_count {
+        keep_first_vcpus(&mut microvm_state.vcpu_states, count)?;
     }
 
     let track_dirty_pages = params.track_dirty_pages;
@@ -880,6 +936,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }
     }

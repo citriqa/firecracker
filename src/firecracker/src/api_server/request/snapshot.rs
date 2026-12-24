@@ -115,6 +115,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
         pmem_overrides: snapshot_config.pmem_overrides,
         clock_realtime: snapshot_config.clock_realtime,
         mem_prefault: snapshot_config.mem_prefault,
+        vcpu_count: snapshot_config.vcpu_count,
         huge_pages: snapshot_config.huge_pages,
     };
 
@@ -222,6 +223,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -258,6 +260,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -295,6 +298,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -330,6 +334,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -369,6 +374,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -445,6 +451,7 @@ mod tests {
             ],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -459,6 +466,7 @@ mod tests {
                 "backend_path": "bar",
                 "backend_type": "File"
             },
+            "vcpu_count": 2,
             "mem_prefault": {
                 "write": [
                     { "start_kib": 0, "size_kib": 16 },
@@ -496,6 +504,7 @@ mod tests {
                     size_kib: 48,
                 }],
             }),
+            vcpu_count: Some(2),
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
@@ -538,6 +547,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();

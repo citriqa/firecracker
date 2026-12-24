@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(target_arch = "x86_64")]
+use kvm_bindings::{KVM_MP_STATE_HALTED, KVM_MP_STATE_UNINITIALIZED};
 use userfaultfd::{Event, FeatureFlags, UffdBuilder};
 use vm_memory::GuestMemoryBackend;
 #[cfg(target_arch = "aarch64")]
@@ -19,6 +21,8 @@ use vmm::arch::host_page_size;
 use vmm::arch::x86_64::generated::msr_index::{MSR_CSTAR, MSR_LSTAR, MSR_STAR};
 use vmm::builder::{BuildMicrovmFromSnapshotError, build_and_boot_microvm};
 use vmm::devices::virtio::block::CacheType;
+#[cfg(target_arch = "x86_64")]
+use vmm::persist::RestoreVcpuCountError;
 use vmm::persist::{
     GuestMemoryFromFileError, MicrovmState, MicrovmStateError, RestoreFromSnapshotError,
     RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo, snapshot_state_sanity_check,
@@ -390,6 +394,7 @@ fn verify_load_snapshot(
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages,
         }))
         .unwrap();
@@ -544,6 +549,7 @@ fn load_paused_microvm(
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }))
         .unwrap();
@@ -722,6 +728,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: None,
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         }))
         .unwrap_err();
@@ -734,6 +741,114 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             ))
         ))
     ));
+}
+
+/// Loads a snapshot of two vCPUs, the second of which has the given `mp_state`, with `vcpu_count`.
+/// Returns how many vCPUs a snapshot of the restored microVM has.
+#[cfg(target_arch = "x86_64")]
+fn restore_some_vcpus(
+    second_mp_state: u32,
+    vcpu_count: Option<u16>,
+) -> Result<usize, RestoreFromSnapshotError> {
+    let (vmm, mut event_manager) = default_vmm(Some(NOISY_KERNEL_IMAGE));
+    RuntimeApiController::new(vmm.clone())
+        .handle_request(VmmAction::Pause, &mut event_manager)
+        .unwrap();
+    let (mut microvm_state, memory_file) = snapshot_paused_microvm(&vmm, &mut event_manager);
+    // The state cannot be cloned; that of a second snapshot is the same.
+    let (mut second, _) = snapshot_paused_microvm(&vmm, &mut event_manager);
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
+    let mut second = second.vcpu_states.remove(0);
+    second.mp_state.mp_state = second_mp_state;
+    microvm_state.vcpu_states.push(second);
+    let snapshot_file = TempFile::new().unwrap();
+    Snapshot::new(&microvm_state)
+        .save(&mut snapshot_file.as_file())
+        .unwrap();
+
+    let empty_seccomp_filters = get_empty_filters();
+    let mut vm_resources = VmResources::default();
+    let mut preboot_controller = PrebootApiController::new(
+        &empty_seccomp_filters,
+        InstanceInfo::default(),
+        &mut vm_resources,
+        &mut event_manager,
+    );
+    let result =
+        preboot_controller.handle_preboot_request(VmmAction::LoadSnapshot(LoadSnapshotParams {
+            snapshot_path: snapshot_file.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: memory_file.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: None,
+            drive_overrides: vec![],
+            pmem_overrides: vec![],
+            clock_realtime: false,
+            mem_prefault: None,
+            vcpu_count,
+            huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        }));
+    match result {
+        Ok(_) => {}
+        Err(VmmActionError::LoadSnapshot(LoadSnapshotError::RestoreFromSnapshot(err))) => {
+            return Err(err);
+        }
+        Err(err) => panic!("{err}"),
+    }
+    let vmm = preboot_controller.built_vmm.take().unwrap();
+    let configured = usize::from(vm_resources.machine_config.vcpu_count);
+    let (microvm_state, _) = snapshot_paused_microvm(&vmm, &mut event_manager);
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
+    assert_eq!(microvm_state.vcpu_states.len(), configured);
+    Ok(configured)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_load_snapshot_with_fewer_vcpus() {
+    assert_eq!(
+        restore_some_vcpus(KVM_MP_STATE_UNINITIALIZED, Some(1)).unwrap(),
+        1
+    );
+    assert_eq!(
+        restore_some_vcpus(KVM_MP_STATE_UNINITIALIZED, Some(2)).unwrap(),
+        2
+    );
+    assert_eq!(
+        restore_some_vcpus(KVM_MP_STATE_UNINITIALIZED, None).unwrap(),
+        2
+    );
+    // One the guest has started is only restored, never left out.
+    assert_eq!(restore_some_vcpus(KVM_MP_STATE_HALTED, Some(2)).unwrap(), 2);
+    let refusals = [
+        (KVM_MP_STATE_HALTED, 1, RestoreVcpuCountError::Started(1)),
+        (
+            KVM_MP_STATE_UNINITIALIZED,
+            0,
+            RestoreVcpuCountError::OutOfRange {
+                requested: 0,
+                saved: 2,
+            },
+        ),
+        (
+            KVM_MP_STATE_UNINITIALIZED,
+            3,
+            RestoreVcpuCountError::OutOfRange {
+                requested: 3,
+                saved: 2,
+            },
+        ),
+    ];
+    for (second_mp_state, vcpu_count, expected) in refusals {
+        match restore_some_vcpus(second_mp_state, Some(vcpu_count)) {
+            Err(RestoreFromSnapshotError::VcpuCount(err)) => assert_eq!(err, expected),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// Loads a snapshot with `mem_prefault`, without resuming the microVM.
@@ -764,6 +879,7 @@ fn load_with_prefault(
             pmem_overrides: vec![],
             clock_realtime: false,
             mem_prefault: Some(mem_prefault),
+            vcpu_count: None,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         },
     ));
@@ -946,6 +1062,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         pmem_overrides: vec![],
         clock_realtime: false,
         mem_prefault: None,
+        vcpu_count: None,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
     });
     let err = preboot_api_controller.handle_preboot_request(req);

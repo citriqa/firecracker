@@ -172,6 +172,9 @@ pub struct LoadSnapshotParams {
     pub clock_realtime: bool,
     /// Guest memory to populate before the microVM runs. Only valid with a `File` backend.
     pub mem_prefault: Option<MemPrefaultConfig>,
+    /// [x86_64 only] How many of the saved vCPUs to restore, from the first on, `None` for all. The
+    /// guest must never have started the others.
+    pub vcpu_count: Option<u16>,
     /// Selects the huge-page configuration to use for the restored microVM.
     pub huge_pages: SnapshotLoadHugePageConfig,
 }
@@ -218,6 +221,9 @@ pub struct LoadSnapshotConfig {
     /// Guest memory to populate before the microVM runs. Only valid with a `File` backend.
     #[serde(default)]
     pub mem_prefault: Option<MemPrefaultConfig>,
+    /// [x86_64 only] How many of the saved vCPUs to restore, from the first on; all if omitted.
+    #[serde(default)]
+    pub vcpu_count: Option<u16>,
     /// Selects the huge-page configuration to use for the restored microVM.
     #[serde(default)]
     pub huge_pages: SnapshotLoadHugePageConfig,

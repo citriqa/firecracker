@@ -2340,6 +2340,15 @@ definitions:
         description:
           Guest memory to populate before the microVM runs. Only valid with a
           `File` memory backend.
+      vcpu_count:
+        type: integer
+        minimum: 1
+        description:
+          "[x86_64 only] How many of the snapshot's vCPUs to restore, from the
+          first on. All of them if omitted. The others do not exist in the
+          restored microVM. The load fails if the guest has ever started one of
+          them, if the snapshot has fewer vCPUs, or if its machine has SMT
+          enabled and the number is odd and above 1."
       huge_pages:
         type: string
         enum:

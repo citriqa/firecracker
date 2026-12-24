@@ -1507,6 +1507,7 @@ mod tests {
                 pmem_overrides: vec![],
                 clock_realtime: false,
                 mem_prefault: None,
+                vcpu_count: None,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             },
         )));

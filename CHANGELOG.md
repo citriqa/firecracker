@@ -30,6 +30,10 @@ and this project adheres to
   guest memory that Firecracker copies or maps from the memory file before the
   microVM runs. See
   [When loading a snapshot](docs/prefault.md#when-loading-a-snapshot).
+- Added the `vcpu_count` field to the `PUT /snapshot/load` API on x86_64: how
+  many of the snapshot's vCPUs to restore, if the guest has not started the
+  others. See
+  [Loading snapshots](docs/snapshotting/snapshot-support.md#loading-snapshots).
 
 ### Changed
 
