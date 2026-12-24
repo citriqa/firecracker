@@ -1059,7 +1059,8 @@ mod tests {
       "path_on_host": "{}",
       "root_device": true,
       "read_only": true,
-      "rate_limiter": null
+      "rate_limiter": null,
+      "ext2": null
     }}
   ],
   "memory-hotplug": {{

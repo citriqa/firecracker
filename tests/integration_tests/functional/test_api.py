@@ -1576,6 +1576,7 @@ def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_configure
             "root_device": False,
             "read_only": False,
             "rate_limiter": None,
+            "ext2": None,
         }
     ]
 
@@ -1792,6 +1793,7 @@ def test_get_full_config(uvm):
             "root_device": False,
             "read_only": False,
             "rate_limiter": None,
+            "ext2": None,
         }
     ]
 
