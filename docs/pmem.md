@@ -236,6 +236,53 @@ first 1024 bytes (before the superblock) are zero. The guest's memory holds
 the device's `struct page`s, so a snapshot of a guest that probed a large device
 spares a restored microVM their initialization (about 2 ms per GiB).
 
+### Naming the layout after the restore
+
+A microVM can be restored before it is known which layout it is to present. With
+`ext2_layout_open` instead of `ext2_layout`, a pmem override leaves the layout
+open:
+
+```json
+"pmem_overrides": [
+    {
+      "id": "store",
+      "path_on_host": "/srv/store",
+      "ext2_layout_open": true
+    }
+]
+```
+
+The layout is then named while the microVM runs (or is paused), once:
+
+```console
+curl --unix-socket $socket_location -i \
+    -X PATCH 'http://localhost/pmem/store' \
+    -H 'Content-Type: application/json' \
+    -d '{
+         "id": "store",
+         "ext2_layout": "/srv/store-layout"
+    }'
+```
+
+The conditions of `ext2_layout` hold for the layout named later. In addition:
+
+- The device in the snapshot must have a layout and a `region_size_mib`. Neither
+  the layout nor `path_on_host` is read when the snapshot is loaded.
+- The guest's accesses to the device wait until the layout is named; they never
+  read anything else.
+- Loading the snapshot fails if no userfaultfd can serve the device (see above),
+  or without a `pmem_mapper` filter.
+- The request that names the layout returns before the layout is read, by the
+  device's `pmem_mapper` thread. If it cannot be used (it is missing or damaged,
+  or its file system does not fit the device), Firecracker panics, as it does
+  for a file that cannot be mapped.
+- That thread applies its seccomp filter only once it has read the layout, as
+  the filter does not allow what reading it takes. It handles no access of the
+  guest before, but until then it is a thread of Firecracker's that no filter
+  confines: name the layout before the guest runs anything untrusted.
+- The microVM cannot be snapshotted while the layout is open. Once it is named,
+  a snapshot records it.
+
 ## Security
 
 It is not recommended to use the same backing file for `virtio-pmem` across

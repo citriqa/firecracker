@@ -19,8 +19,9 @@ use vmm::arch::aarch64::regs::{Aarch64RegisterVec, KVM_REG_ARM_TIMER_CNT, TCR_EL
 use vmm::arch::host_page_size;
 #[cfg(target_arch = "x86_64")]
 use vmm::arch::x86_64::generated::msr_index::{MSR_CSTAR, MSR_LSTAR, MSR_STAR};
-use vmm::builder::{BuildMicrovmFromSnapshotError, build_and_boot_microvm};
+use vmm::builder::{BuildMicrovmFromSnapshotError, build_and_boot_microvm, build_microvm_for_boot};
 use vmm::devices::virtio::block::CacheType;
+use vmm::devices::virtio::pmem::ext2_dir::{BLOCK_GROUP_SIZE, BLOCKS_PER_GROUP, INODES_PER_GROUP};
 #[cfg(target_arch = "x86_64")]
 use vmm::persist::RestoreVcpuCountError;
 use vmm::persist::{
@@ -31,9 +32,9 @@ use vmm::resources::VmResources;
 use vmm::rpc_interface::{
     LoadSnapshotError, PrebootApiController, RuntimeApiController, VmmAction, VmmActionError,
 };
-use vmm::seccomp::get_empty_filters;
+use vmm::seccomp::{BpfThreadMap, get_empty_filters};
 use vmm::snapshot::Snapshot;
-use vmm::test_utils::mock_resources::{MockVmResources, NOISY_KERNEL_IMAGE};
+use vmm::test_utils::mock_resources::{MockBootSourceConfig, MockVmResources, NOISY_KERNEL_IMAGE};
 use vmm::test_utils::{create_vmm, default_vmm, default_vmm_no_boot};
 use vmm::vmm_config::balloon::BalloonDeviceConfig;
 use vmm::vmm_config::boot_source::BootSourceConfig;
@@ -43,9 +44,10 @@ use vmm::vmm_config::machine_config::{
     HugePageConfig, MachineConfig, MachineConfigUpdate, PrefaultRange,
 };
 use vmm::vmm_config::net::NetworkInterfaceConfig;
+use vmm::vmm_config::pmem::{PmemConfig, PmemDeviceUpdateConfig, PmemExt2Config};
 use vmm::vmm_config::snapshot::{
     CreateSnapshotParams, LoadSnapshotParams, MemBackendConfig, MemBackendType, MemPrefaultConfig,
-    SnapshotLoadHugePageConfig, SnapshotType,
+    PmemOverride, SnapshotLoadHugePageConfig, SnapshotType,
 };
 use vmm::vmm_config::vsock::VsockDeviceConfig;
 use vmm::vstate::memory::test_utils::into_region_ext;
@@ -54,6 +56,7 @@ use vmm::vstate::memory::{
 };
 use vmm::vstate::prefault::PrefaultError;
 use vmm::{DumpCpuConfigError, EventManager, FcExitCode, Vmm};
+use vmm_sys_util::tempdir::TempDir;
 use vmm_sys_util::tempfile::TempFile;
 
 #[allow(unused_mut, unused_variables)]
@@ -998,6 +1001,160 @@ fn test_load_snapshot_with_prefault() {
             RestoreFromSnapshotError::PrefaultWithoutFile
         ));
     }
+}
+
+#[test]
+fn test_load_snapshot_with_open_ext2_layout() {
+    // A directory, and two layouts of it: one for the snapshot, one to name after the restore.
+    let store = TempDir::new().unwrap();
+    std::fs::write(store.as_path().join("file"), b"contents").unwrap();
+    let write_layout = || {
+        let layout = TempDir::new().unwrap();
+        ext2::Builder {
+            blocks_per_group: BLOCKS_PER_GROUP,
+            inodes_per_group: INODES_PER_GROUP,
+            size: BLOCK_GROUP_SIZE,
+            root_dir: Some(store.as_path().to_path_buf()),
+            ..Default::default()
+        }
+        .allocate_memory()
+        .unwrap()
+        .build()
+        .unwrap()
+        .write_layout(layout.as_path())
+        .unwrap();
+        layout
+    };
+    let path = |dir: &TempDir| dir.as_path().to_str().unwrap().to_string();
+    let (snapshot_layout, named_layout) = (write_layout(), write_layout());
+
+    let boot_source = MockBootSourceConfig::new().with_default_boot_args();
+    let mut resources: VmResources = MockVmResources::new()
+        .with_boot_source(boot_source.into())
+        .into();
+    resources
+        .build_pmem_device(PmemConfig {
+            id: "store".to_string(),
+            path_on_host: path(&store),
+            read_only: true,
+            ext2: Some(PmemExt2Config {
+                layout: Some(path(&snapshot_layout)),
+                region_size_mib: Some(2 * (BLOCK_GROUP_SIZE >> 20)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut event_manager = EventManager::new().unwrap();
+    // Built paused, and never resumed: the test kernel would exit.
+    let vmm = build_microvm_for_boot(
+        &InstanceInfo::default(),
+        &resources,
+        &mut event_manager,
+        &get_empty_filters(),
+    )
+    .unwrap();
+
+    let snapshot_file = TempFile::new().unwrap();
+    let memory_file = TempFile::new().unwrap();
+    let create_snapshot = || {
+        VmmAction::CreateSnapshot(CreateSnapshotParams {
+            snapshot_type: SnapshotType::Full,
+            snapshot_path: snapshot_file.as_path().to_path_buf(),
+            mem_file_path: memory_file.as_path().to_path_buf(),
+            sync_snapshot_files: false,
+        })
+    };
+    RuntimeApiController::new(vmm.clone())
+        .handle_request(create_snapshot(), &mut event_manager)
+        .unwrap();
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
+    drop(vmm);
+    // The restore does not read the snapshot's layout.
+    snapshot_layout.remove().unwrap();
+
+    let load = |filters: &BpfThreadMap| {
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vm_resources = VmResources::default();
+        let mut controller = PrebootApiController::new(
+            filters,
+            InstanceInfo::default(),
+            &mut vm_resources,
+            &mut event_manager,
+        );
+        controller
+            .handle_preboot_request(VmmAction::LoadSnapshot(LoadSnapshotParams {
+                snapshot_path: snapshot_file.as_path().to_path_buf(),
+                mem_backend: MemBackendConfig {
+                    backend_path: memory_file.as_path().to_path_buf(),
+                    backend_type: MemBackendType::File,
+                },
+                track_dirty_pages: false,
+                resume_vm: false,
+                network_overrides: vec![],
+                vsock_override: None,
+                drive_overrides: vec![],
+                pmem_overrides: vec![PmemOverride {
+                    id: "store".to_string(),
+                    path_on_host: path(&store),
+                    ext2_layout: None,
+                    ext2_layout_open: true,
+                }],
+                clock_realtime: false,
+                mem_prefault: None,
+                vcpu_count: None,
+                huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            }))
+            .map(|_| controller.built_vmm.take().unwrap())
+    };
+
+    let mut without_mapper = get_empty_filters();
+    without_mapper.remove("pmem_mapper").unwrap();
+    let error = load(&without_mapper).unwrap_err().to_string();
+    assert!(
+        error.contains("cannot be left open without a seccomp filter"),
+        "{error}"
+    );
+
+    let vmm = load(&get_empty_filters()).unwrap();
+    let mut controller = RuntimeApiController::new(vmm.clone());
+    let error = controller
+        .handle_request(create_snapshot(), &mut event_manager)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("ext2 pmem with an open layout(id: store)"),
+        "{error}"
+    );
+
+    let name_layout = |id: &str| {
+        VmmAction::UpdatePmemDevice(PmemDeviceUpdateConfig {
+            id: id.to_string(),
+            ext2_layout: Some(path(&named_layout)),
+            ..Default::default()
+        })
+    };
+    let error = controller
+        .handle_request(name_layout("other"), &mut event_manager)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not found"), "{error}");
+    controller
+        .handle_request(name_layout("store"), &mut event_manager)
+        .unwrap();
+    let error = controller
+        .handle_request(name_layout("store"), &mut event_manager)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no open layout"), "{error}");
+
+    let config = vmm.lock().unwrap().full_config();
+    let ext2 = config.pmem_devices[0].ext2.as_ref().unwrap();
+    assert_eq!(ext2.layout, Some(path(&named_layout)));
+    controller
+        .handle_request(create_snapshot(), &mut event_manager)
+        .unwrap();
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
 }
 
 #[test]

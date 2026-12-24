@@ -97,14 +97,20 @@ impl Pmem {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::assert_matches;
+    use vmm_sys_util::tempdir::TempDir;
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
     use crate::devices::virtio::device::VirtioDevice;
+    use crate::devices::virtio::pmem::ext2_dir::{self, Ext2DirError};
     use crate::devices::virtio::test_utils::default_mem;
+    use crate::utils::u64_to_usize;
+    use crate::vmm_config::pmem::PmemExt2Config;
     use crate::vstate::vm::tests::setup_vm;
+
+    const FILE_CONTENTS: &[u8] = b"contents of a file";
 
     #[test]
     fn test_persistence() {
@@ -154,15 +160,10 @@ mod tests {
         assert_eq!(restored_pmem.config, pmem_state.config);
     }
 
-    #[test]
-    fn test_persistence_ext2_layout() {
-        use vmm_sys_util::tempdir::TempDir;
-
-        use crate::devices::virtio::pmem::ext2_dir;
-        use crate::vmm_config::pmem::PmemExt2Config;
-
+    /// A directory with a file `file` of `FILE_CONTENTS`, and a layout of it of one block group.
+    pub(crate) fn ext2_dir_and_layout() -> (TempDir, TempDir) {
         let src = TempDir::new().unwrap();
-        std::fs::write(src.as_path().join("file"), b"contents").unwrap();
+        std::fs::write(src.as_path().join("file"), FILE_CONTENTS).unwrap();
         let layout = TempDir::new().unwrap();
         ext2::Builder {
             blocks_per_group: ext2_dir::BLOCKS_PER_GROUP,
@@ -177,6 +178,12 @@ mod tests {
         .unwrap()
         .write_layout(layout.as_path())
         .unwrap();
+        (src, layout)
+    }
+
+    #[test]
+    fn test_persistence_ext2_layout() {
+        let (src, layout) = ext2_dir_and_layout();
         let config = PmemConfig {
             id: "store".into(),
             path_on_host: src.as_path().to_str().unwrap().to_string(),
@@ -210,6 +217,74 @@ mod tests {
             restored_pmem.guest_region.config_space.size,
             u64::from(ext2_dir::BLOCK_GROUP_SIZE)
         );
+    }
+
+    #[test]
+    fn test_restore_open_ext2_layout() {
+        let (src, layout) = ext2_dir_and_layout();
+        let layout = layout.as_path().to_str().unwrap().to_string();
+        let config = PmemConfig {
+            id: "store".into(),
+            path_on_host: src.as_path().to_str().unwrap().to_string(),
+            read_only: true,
+            ext2: Some(PmemExt2Config {
+                layout: Some(layout.clone()),
+                region_size_mib: Some(2 * (ext2_dir::BLOCK_GROUP_SIZE >> 20)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let guest_mem = default_mem();
+        let vm = Arc::new(setup_vm());
+        let mut pmem = Pmem::new(vm.clone(), config.clone(), None).unwrap();
+        // Only a restore leaves a layout open.
+        assert_matches!(
+            pmem.name_ext2_layout(layout.clone()),
+            Err(PmemError::NameExt2Layout(Ext2DirError::LayoutNotOpen))
+        );
+        assert_eq!(pmem.config, config);
+        let mut pmem_state = pmem.save();
+        drop(pmem);
+
+        // As `PmemOverride::ext2_layout_open` does.
+        pmem_state.config.ext2.as_mut().unwrap().layout = None;
+        let restore = |mapper_filter| {
+            Pmem::restore(
+                PmemConstructorArgs {
+                    mem: &guest_mem,
+                    vm: vm.clone(),
+                    mapper_filter,
+                },
+                &pmem_state,
+            )
+        };
+        assert_matches!(
+            restore(None).unwrap_err(),
+            PmemPersistError::Pmem(PmemError::Ext2(Ext2DirError::OpenWithoutFilter))
+        );
+        let mut pmem = restore(Some(Arc::new(vec![]))).unwrap();
+        assert_eq!(
+            pmem.guest_region.config_space.size,
+            2 * u64::from(ext2_dir::BLOCK_GROUP_SIZE)
+        );
+        assert!(pmem.config.ext2.as_ref().unwrap().layout_is_open());
+
+        pmem.name_ext2_layout(layout.clone()).unwrap();
+        assert_eq!(pmem.config, config);
+        assert_matches!(
+            pmem.name_ext2_layout(layout),
+            Err(PmemError::NameExt2Layout(Ext2DirError::LayoutNotOpen))
+        );
+        // SAFETY: the region is mapped readable for as long as the device lives.
+        let region = unsafe {
+            std::slice::from_raw_parts(
+                pmem.mmap.mmap_ptr as *const u8,
+                u64_to_usize(pmem.mmap.mmap_len),
+            )
+        };
+        // The file's block is somewhere in the file system.
+        let (blocks, _) = region.as_chunks::<{ ext2::BLOCK_SIZE }>();
+        assert!(blocks.iter().any(|block| block.starts_with(FILE_CONTENTS)));
     }
 
     #[test]

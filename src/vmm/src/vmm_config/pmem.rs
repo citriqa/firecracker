@@ -37,7 +37,7 @@ pub enum PmemConfigError {
 }
 
 /// Configuration for updating a pmem device at runtime.
-/// Only the rate limiter can be updated.
+/// Only the rate limiter can be updated, and an open ext2 layout be named.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PmemDeviceUpdateConfig {
@@ -45,6 +45,11 @@ pub struct PmemDeviceUpdateConfig {
     pub id: String,
     /// New rate limiter config.
     pub rate_limiter: Option<RateLimiterConfig>,
+    /// For an ext2 device restored with an open layout (`PmemOverride::ext2_layout_open`): the
+    /// layout to present (`PmemExt2Config::layout`), whose file system must fit the device. It
+    /// can be named once. It is read after the update has returned: Firecracker panics if it
+    /// cannot be used.
+    pub ext2_layout: Option<String>,
 }
 
 /// Use this structure to setup a Pmem device before boothing the kernel.
@@ -95,6 +100,14 @@ pub struct PmemExt2Config {
 }
 
 impl PmemExt2Config {
+    /// Whether the layout is open: still to be named, while the microVM runs. Only a snapshot
+    /// load leaves it open (`PmemOverride::ext2_layout_open`), by removing the layout from a
+    /// device with a region size of its own. `validate` refuses the same for a new device, and
+    /// `Vmm::can_snapshot` a snapshot of it, so no other configuration looks like this.
+    pub fn layout_is_open(&self) -> bool {
+        self.layout.is_none() && self.region_size_mib.is_some()
+    }
+
     /// Checks the options against each other and against the device's `read_only`.
     pub fn validate(&self, read_only: bool) -> Result<(), PmemConfigError> {
         // Its files are mapped read-only from the host, and its metadata is not written back.

@@ -164,6 +164,19 @@ mod tests {
         let expected_config = PmemDeviceUpdateConfig {
             id: "1000".to_string(),
             rate_limiter: Some(Default::default()),
+            ext2_layout: None,
+        };
+        assert_eq!(r, VmmAction::UpdatePmemDevice(expected_config));
+
+        let body = r#"{
+            "id": "store",
+            "ext2_layout": "/srv/store-layout"
+        }"#;
+        let r = vmm_action_from_request(parse_patch_pmem(&Body::new(body), Some("store")).unwrap());
+        let expected_config = PmemDeviceUpdateConfig {
+            id: "store".to_string(),
+            rate_limiter: None,
+            ext2_layout: Some("/srv/store-layout".to_string()),
         };
         assert_eq!(r, VmmAction::UpdatePmemDevice(expected_config));
     }

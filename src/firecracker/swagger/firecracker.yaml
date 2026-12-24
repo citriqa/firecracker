@@ -518,10 +518,11 @@ paths:
           schema:
             $ref: "#/definitions/Error"
     patch:
-      summary: Updates the rate limiter of a pmem device. Post-boot only.
+      summary: Updates the rate limiter of a pmem device, or names its open ext2 layout. Post-boot only.
       description:
         Updates the rate limiter applied to the pmem device with the ID specified
-        by the id path parameter.
+        by the id path parameter, and names the layout of an ext2 device that a
+        snapshot load left open.
       operationId: patchGuestPmemByID
       parameters:
         - name: id
@@ -531,7 +532,7 @@ paths:
           type: string
         - name: body
           in: body
-          description: Pmem rate limiter properties
+          description: Pmem device properties to update
           required: true
           schema:
             $ref: "#/definitions/PartialPmem"
@@ -2136,7 +2137,7 @@ definitions:
     type: object
     description:
       Defines a partial pmem device structure, used to update the rate limiter
-      for that device, after microvm start.
+      for that device, or to name its open ext2 layout, after microvm start.
     required:
       - id
     properties:
@@ -2144,6 +2145,13 @@ definitions:
         type: string
       rate_limiter:
         $ref: "#/definitions/RateLimiter"
+      ext2_layout:
+        type: string
+        description:
+          For an ext2 device whose layout the snapshot load left open (ext2_layout_open of a
+          pmem override), the host path of the layout to present, whose file system must fit
+          the device (region_size_mib). It can be named once. The request returns before the
+          layout is read, and Firecracker exits if it cannot be used.
 
   RateLimiter:
     type: object
@@ -2267,6 +2275,15 @@ definitions:
           had read the file system when the snapshot was taken (it was not mounted or
           otherwise held open), as the guest's caches would otherwise hold the old one's
           contents.
+      ext2_layout_open:
+        type: boolean
+        default: false
+        description:
+          For an ext2 device with a layout and a region_size_mib, leaves the layout open, to
+          be named while the microVM runs (ext2_layout of a PATCH to the device). The guest's
+          accesses to the device wait until then. Not allowed with ext2_layout, whose
+          conditions hold for the layout named later. The load fails if no userfaultfd can
+          serve the device, or without a pmem_mapper seccomp filter.
 
   SnapshotLoadParams:
     type: object

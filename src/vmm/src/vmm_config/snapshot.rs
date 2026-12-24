@@ -103,6 +103,12 @@ pub struct PmemOverride {
     /// file system when the snapshot was taken (it was not mounted or otherwise held open), as
     /// the guest's caches would otherwise hold the old one's contents.
     pub ext2_layout: Option<String>,
+    /// For an ext2 device with a layout and a size of its own
+    /// (`PmemExt2Config::region_size_mib`): leaves the layout open, to be named while the microVM
+    /// runs (`PmemDeviceUpdateConfig::ext2_layout`). The guest's accesses to the device wait until
+    /// then. Excludes `ext2_layout`, whose conditions hold for the layout named later.
+    #[serde(default)]
+    pub ext2_layout_open: bool,
 }
 
 /// Selects the huge-page configuration to use when loading a snapshot.

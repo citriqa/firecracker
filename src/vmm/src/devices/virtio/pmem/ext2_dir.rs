@@ -11,6 +11,10 @@
 //! directory or of the prebuilt metadata, mapped over a reservation of the whole region. The
 //! files are opened one by one as they are mapped and closed right after: a directory can hold
 //! more files than the process may keep open.
+//!
+//! A device restored from a snapshot can also have its layout left open: the region is reserved
+//! and registered with a userfaultfd, and accesses to it wait until a layout is named while the
+//! microVM runs (`Ext2Mapper::name_layout`).
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -18,6 +22,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 
 use ext2::{Layout, LayoutSource};
@@ -62,6 +67,12 @@ pub enum Ext2DirError {
     Map(PathBuf, std::io::Error),
     /// Cannot spawn the mapping thread: {0}
     Spawn(std::io::Error),
+    /// The layout cannot be left open without a userfaultfd that can serve the region: {0}
+    OpenWithoutUserfaultfd(userfaultfd::Error),
+    /// The layout cannot be left open without a seccomp filter for the pmem_mapper thread
+    OpenWithoutFilter,
+    /// The device has no open layout: it was not restored with one, or the layout is named already
+    LayoutNotOpen,
 }
 
 /// An ext2 region in this process's memory: unmapped when dropped, unless it is handed over with
@@ -128,17 +139,22 @@ pub struct LazyMapping {
 /// here, for the file system's size, which the region must fit (`reserve_layout`): the region can
 /// be registered with KVM before the mappings are read, so that reading them overlaps the wait
 /// for the SRCU grace period which the irqchip starts (see `KvmVm::create_vcpus`). A file system
-/// built at start is built here.
+/// built at start is built here. With an open layout (`PmemExt2Config::layout_is_open`), no file
+/// is read.
 pub fn reserve_region(
     root: &Path,
     config: &PmemExt2Config,
 ) -> Result<(Ext2Region, Ext2Files), Ext2DirError> {
-    let (region, source) = match &config.layout {
-        None => {
+    let (region, source) = match (&config.layout, config.region_size_mib) {
+        (None, None) => {
             let (region, layout) = build(root, config)?;
-            (region, FilesSource::Built(layout))
+            (region, Some(FilesSource::Built(layout)))
         }
-        Some(dir) => reserve_layout(Path::new(dir), config.region_size_mib)?,
+        (None, Some(region_size_mib)) => (reserve(region_len(region_size_mib))?, None),
+        (Some(dir), region_size_mib) => {
+            let (region, layout) = reserve_layout(Path::new(dir), region_size_mib)?;
+            (region, Some(FilesSource::Prebuilt(layout)))
+        }
     };
     let files = Ext2Files {
         root: root.to_path_buf(),
@@ -153,7 +169,8 @@ pub fn reserve_region(
 pub struct Ext2Files {
     root: PathBuf,
     region: RegionRange,
-    source: FilesSource,
+    /// `None` if the layout is open.
+    source: Option<FilesSource>,
 }
 
 /// Where the mappings of a region come from.
@@ -161,29 +178,77 @@ pub struct Ext2Files {
 enum FilesSource {
     /// A file system built at start: its metadata is in the region, its files' layout is this.
     Built(Layout),
-    /// A prebuilt layout: its directory, its `mappings` file, and the size of its file system,
-    /// which that file's header gave.
-    Prebuilt {
-        dir: PathBuf,
-        mappings_path: PathBuf,
-        mappings: File,
-        size: u32,
-    },
+    /// A prebuilt layout.
+    Prebuilt(PrebuiltLayout),
+}
+
+/// A prebuilt layout of which only the header is read.
+#[derive(Debug)]
+struct PrebuiltLayout {
+    /// Its directory.
+    dir: PathBuf,
+    mappings_path: PathBuf,
+    /// Its `mappings` file.
+    mappings: File,
+    /// The size of its file system, which that file's header gave.
+    size: u32,
+}
+
+impl PrebuiltLayout {
+    /// Opens the `mappings` file of the layout in the directory `dir` and reads its header.
+    fn open(dir: &Path) -> Result<Self, Ext2DirError> {
+        let mappings_path = dir.join(ext2::MAPPINGS_FILE);
+        let read_error = |e| Ext2DirError::ReadLayout(mappings_path.clone(), e);
+        let mappings = File::open(&mappings_path).map_err(|e| read_error(e.into()))?;
+        let (size, _) = Layout::read_header(&mappings).map_err(read_error)?;
+        check_aligned(size)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            mappings_path,
+            mappings,
+            size,
+        })
+    }
+
+    /// Checks that the file system fits a region of `len` bytes.
+    fn check_fits(&self, len: usize) -> Result<(), Ext2DirError> {
+        if self.size as usize > len {
+            return Err(Ext2DirError::RegionTooSmall(self.size, len));
+        }
+        Ok(())
+    }
 }
 
 impl Ext2Files {
+    /// Whether the region's layout is open: `map` then needs `lazy`.
+    pub fn layout_is_open(&self) -> bool {
+        self.source.is_none()
+    }
+
     /// Reads and checks the region's layout and maps its files. With `lazy`, the region is
     /// registered with a userfaultfd and this returns at once, with the thread that maps the files
     /// on the first access to them (`Ext2Mapper`). Without it, or if no userfaultfd can serve the
-    /// region, every file is mapped before this returns.
+    /// region, every file is mapped before this returns. If the layout is open, there is nothing to
+    /// map yet: the thread waits for a layout (`Ext2Mapper::name_layout`), and without `lazy` or a
+    /// userfaultfd this fails.
     ///
     /// # Safety
     ///
     /// The region from `reserve_region` must stay mapped until this returns and, if it returns a
     /// mapper, until the mapper is dropped: both map files over it (`MAP_FIXED`).
     pub unsafe fn map(self, lazy: Option<LazyMapping>) -> Result<Option<Ext2Mapper>, Ext2DirError> {
-        let region = self.region;
-        let (layout, mut files) = self.open()?;
+        let Self {
+            root,
+            region,
+            source,
+        } = self;
+        let Some(source) = source else {
+            let lazy = lazy.ok_or(Ext2DirError::OpenWithoutFilter)?;
+            let uffd =
+                register_userfaultfd(region).map_err(Ext2DirError::OpenWithoutUserfaultfd)?;
+            return Ext2Mapper::spawn_open(uffd, region, root, lazy).map(Some);
+        };
+        let (layout, mut files) = source.open(root, region.len)?;
         if let Some(lazy) = lazy {
             match register_userfaultfd(region) {
                 Ok(uffd) => return Ext2Mapper::spawn(uffd, region, layout, files, lazy).map(Some),
@@ -197,25 +262,24 @@ impl Ext2Files {
         map_all(region, &layout, &mut files)?;
         Ok(None)
     }
+}
 
-    /// The region's layout, its mappings checked against the region, and the files they map.
-    fn open(self) -> Result<(Layout, OpenFiles), Ext2DirError> {
+impl FilesSource {
+    /// The layout of a region of `region_len` bytes, its mappings checked against the region, and
+    /// the files below `root` they map.
+    fn open(self, root: PathBuf, region_len: usize) -> Result<(Layout, OpenFiles), Ext2DirError> {
         // The file system's size: a layout's may be smaller than its region, whose rest is no
         // part of it, and no mapping may reach there.
-        let (layout, metadata, fs_len) = match self.source {
-            FilesSource::Built(layout) => (layout, Metadata::InRegion, self.region.len),
-            FilesSource::Prebuilt {
-                dir,
-                mappings_path,
-                mappings,
-                size,
-            } => {
-                let (layout, metadata) = read_layout(&dir, mappings_path, &mappings, size)?;
-                (layout, metadata, size as usize)
+        let (layout, metadata, fs_len) = match self {
+            Self::Built(layout) => (layout, Metadata::InRegion, region_len),
+            Self::Prebuilt(prebuilt) => {
+                let fs_len = prebuilt.size as usize;
+                let (layout, metadata) = read_layout(prebuilt)?;
+                (layout, metadata, fs_len)
             }
         };
         check_mappings(&layout, fs_len)?;
-        let files = OpenFiles::new(self.root, metadata)?;
+        let files = OpenFiles::new(root, metadata)?;
         Ok((layout, files))
     }
 }
@@ -264,15 +328,22 @@ fn register_userfaultfd(region: RegionRange) -> Result<Uffd, userfaultfd::Error>
 /// (`LazyFiles`) meanwhile, which keeps a Nix store path from being garbage collected, and with a
 /// layout all that it refers to.
 ///
+/// With an open layout, the thread first waits until one is named (`name_layout`), and leaves the
+/// faults waiting meanwhile.
+///
 /// Dropping the handle stops the thread and waits for it: the region must stay mapped until then.
 #[derive(Debug)]
 pub struct Ext2Mapper {
-    /// Signalled to stop the thread.
+    /// Takes the directory of the layout to the thread, as long as the layout is open. Dropping it
+    /// unnamed ends the thread.
+    open_layout: Option<Sender<PathBuf>>,
+    /// Signalled to stop the thread once it serves faults.
     stop: EventFd,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Ext2Mapper {
+    /// Spawns the thread for a region with the given layout and files.
     fn spawn(
         uffd: Uffd,
         region: RegionRange,
@@ -280,34 +351,90 @@ impl Ext2Mapper {
         files: OpenFiles,
         lazy: LazyMapping,
     ) -> Result<Self, Ext2DirError> {
+        Self::spawn_with(uffd, region, lazy, None, || Some((layout, files)))
+    }
+
+    /// Spawns the thread for a region whose layout, of the directory `root`, is still open. A
+    /// layout that is refused panics, as a file that cannot be mapped does: the guest's accesses
+    /// to the region could never complete.
+    fn spawn_open(
+        uffd: Uffd,
+        region: RegionRange,
+        root: PathBuf,
+        lazy: LazyMapping,
+    ) -> Result<Self, Ext2DirError> {
+        let (sender, receiver) = mpsc::channel::<PathBuf>();
+        let id = lazy.id.clone();
+        Self::spawn_with(uffd, region, lazy, Some(sender), move || {
+            // Fails if the sender is dropped: the device is, with its layout still open.
+            let dir = receiver.recv().ok()?;
+            let opened = PrebuiltLayout::open(&dir).and_then(|layout| {
+                layout.check_fits(region.len)?;
+                FilesSource::Prebuilt(layout).open(root, region.len)
+            });
+            Some(opened.unwrap_or_else(|err| panic!("pmem {id}: {err}")))
+        })
+    }
+
+    /// Spawns the thread, which first gets its layout and files from `open`, or ends if there are
+    /// none. Its seccomp filter does not allow what reading a layout takes, so it applies the
+    /// filter only after. Until then it takes no input from the guest: it reads the first fault
+    /// from the userfaultfd later.
+    fn spawn_with(
+        uffd: Uffd,
+        region: RegionRange,
+        lazy: LazyMapping,
+        open_layout: Option<Sender<PathBuf>>,
+        open: impl FnOnce() -> Option<(Layout, OpenFiles)> + Send + 'static,
+    ) -> Result<Self, Ext2DirError> {
+        let LazyMapping { id, seccomp_filter } = lazy;
         let stop = EventFd::new(libc::EFD_NONBLOCK).map_err(Ext2DirError::Spawn)?;
-        let mut work = LazyFiles {
-            uffd,
-            region,
-            mapped: vec![false; layout.mappings.len()],
-            layout,
-            files,
-            id: lazy.id.clone(),
-            stop: stop.try_clone().map_err(Ext2DirError::Spawn)?,
-        };
+        let thread_stop = stop.try_clone().map_err(Ext2DirError::Spawn)?;
         let thread = std::thread::Builder::new()
-            .name(format!("fc_pmem_{}", lazy.id))
+            .name(format!("fc_pmem_{id}"))
             .spawn(move || {
-                if let Err(err) = apply_filter(&lazy.seccomp_filter) {
+                let Some((layout, files)) = open() else {
+                    return;
+                };
+                let mut work = LazyFiles {
+                    uffd,
+                    region,
+                    mapped: vec![false; layout.mappings.len()],
+                    layout,
+                    files,
+                    id,
+                    stop: thread_stop,
+                };
+                if let Err(err) = apply_filter(&seccomp_filter) {
                     panic!("Failed to apply seccomp filter on pmem mapper: {err}");
                 }
                 work.run();
             })
             .map_err(Ext2DirError::Spawn)?;
         Ok(Self {
+            open_layout,
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// Names the open layout: hands the directory `dir` of a prebuilt layout to the thread,
+    /// without waiting for it. Whether the thread can use the layout shows only later: it panics
+    /// if not.
+    pub fn name_layout(&mut self, dir: PathBuf) -> Result<(), Ext2DirError> {
+        self.open_layout
+            .take()
+            .ok_or(Ext2DirError::LayoutNotOpen)?
+            .send(dir)
+            .expect("the pmem mapping thread ended before its layout was named");
+        Ok(())
     }
 }
 
 impl Drop for Ext2Mapper {
     fn drop(&mut self) {
+        // Ends the thread if its layout is still open.
+        self.open_layout = None;
         // Only a full counter could make this fail, and nothing else writes to it.
         self.stop
             .write(1)
@@ -473,18 +600,21 @@ fn build(root: &Path, config: &PmemExt2Config) -> Result<(Ext2Region, Layout), E
 fn reserve_layout(
     dir: &Path,
     region_size_mib: Option<u32>,
-) -> Result<(Ext2Region, FilesSource), Ext2DirError> {
-    let mappings_path = dir.join(ext2::MAPPINGS_FILE);
-    let read_error = |e| Ext2DirError::ReadLayout(mappings_path.clone(), e);
-    let mappings = File::open(&mappings_path).map_err(|e| read_error(e.into()))?;
-    let (size, _) = Layout::read_header(&mappings).map_err(read_error)?;
-    check_aligned(size)?;
+) -> Result<(Ext2Region, PrebuiltLayout), Ext2DirError> {
+    let layout = PrebuiltLayout::open(dir)?;
+    let len = region_size_mib.map_or(layout.size as usize, region_len);
+    layout.check_fits(len)?;
+    Ok((reserve(len)?, layout))
+}
 
-    // Validated as a multiple of 2 MiB by `PmemExt2Config::validate`.
-    let len = region_size_mib.map_or(size as usize, |mib| u64_to_usize(u64::from(mib) << 20));
-    if size as usize > len {
-        return Err(Ext2DirError::RegionTooSmall(size, len));
-    }
+/// The length in bytes of a region of `region_size_mib`, which `PmemExt2Config::validate` checked
+/// to be a multiple of 2 MiB.
+fn region_len(region_size_mib: u32) -> usize {
+    u64_to_usize(u64::from(region_size_mib) << 20)
+}
+
+/// Reserves a region of `len` bytes, to map a layout's files over.
+fn reserve(len: usize) -> Result<Ext2Region, Ext2DirError> {
     // Private anonymous memory: what no mapping covers, free space of the file system or what
     // lies past its end, reads as the zero page and takes no memory.
     // SAFETY: a new mapping at an address the kernel chooses; the result is checked.
@@ -501,31 +631,23 @@ fn reserve_layout(
     if ptr == libc::MAP_FAILED {
         return Err(Ext2DirError::Reserve(std::io::Error::last_os_error()));
     }
-    let region = Ext2Region {
+    Ok(Ext2Region {
         ptr: ptr.cast(),
         len,
-    };
-    let source = FilesSource::Prebuilt {
-        dir: dir.to_path_buf(),
+    })
+}
+
+/// Reads the mappings of a prebuilt layout and opens its metadata.
+fn read_layout(prebuilt: PrebuiltLayout) -> Result<(Layout, Metadata), Ext2DirError> {
+    let PrebuiltLayout {
+        dir,
         mappings_path,
         mappings,
         size,
-    };
-    Ok((region, source))
-}
-
-/// Reads the mappings of the prebuilt layout in the directory `dir`, from its `mappings` file,
-/// whose header gave the size `size` of its file system (`reserve_layout`), and opens its
-/// metadata.
-fn read_layout(
-    dir: &Path,
-    mappings_path: PathBuf,
-    mappings: &File,
-    size: u32,
-) -> Result<(Layout, Metadata), Ext2DirError> {
+    } = prebuilt;
     // SAFETY: the layout stays unchanged while the microVM runs, as the files it maps do
     // (`PmemExt2Config::layout`).
-    let layout = match unsafe { Layout::map(mappings) } {
+    let layout = match unsafe { Layout::map(&mappings) } {
         Ok(layout) => layout,
         Err(e) => return Err(Ext2DirError::ReadLayout(mappings_path, e)),
     };
@@ -697,7 +819,8 @@ mod tests {
     /// The region of `config`, mapped at once, and its layout.
     fn map_eagerly(root: &Path, config: &PmemExt2Config) -> (Ext2Region, Layout) {
         let (region, files) = reserve_region(root, config).unwrap();
-        let (layout, mut files) = files.open().unwrap();
+        let source = files.source.expect("the layout is not open");
+        let (layout, mut files) = source.open(files.root, region.len).unwrap();
         map_all(region.range(), &layout, &mut files).unwrap();
         (region, layout)
     }
@@ -999,6 +1122,108 @@ mod tests {
             map_region(src.as_path(), &sized_layout_config(&out, region_mib), None).unwrap_err(),
             Ext2DirError::RegionTooSmall(s, len)
                 if s == BLOCK_GROUP_SIZE && len == u64_to_usize(u64::from(region_mib) << 20)
+        ));
+    }
+
+    /// The region of a device of `region_size_mib` with an open layout, for the directory `root`,
+    /// and its mapper, as a restore creates them. Bind both, region first, as with `map_region`.
+    fn open_region(root: &Path, region_size_mib: u32) -> (Ext2Region, Ext2Mapper) {
+        let config = PmemExt2Config {
+            region_size_mib: Some(region_size_mib),
+            ..Default::default()
+        };
+        let lazy = LazyMapping {
+            id: "open".into(),
+            seccomp_filter: Arc::new(vec![]),
+        };
+        let (region, mapper) = map_region(root, &config, Some(lazy)).unwrap();
+        (region, mapper.expect("an open layout has a mapper"))
+    }
+
+    #[test]
+    fn test_open_layout() {
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        // Larger than the layout: the rest reads as zeros.
+        let region_mib = 3 * (BLOCK_GROUP_SIZE >> 20);
+        let (eager, _) = map_eagerly(src.as_path(), &sized_layout_config(&out, region_mib));
+
+        let (region, mut mapper) = open_region(src.as_path(), region_mib);
+        assert_eq!(region.len, eager.len);
+        let region_bytes = bytes(&region);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| region_bytes.to_vec());
+            // An access waits for the layout; it does not read zeros.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!reader.is_finished(), "read a region without a layout");
+
+            mapper.name_layout(out.as_path().to_path_buf()).unwrap();
+            assert!(reader.join().unwrap() == bytes(&eager), "region differs");
+        });
+
+        // Named once and for all.
+        assert!(matches!(
+            mapper.name_layout(out.as_path().to_path_buf()),
+            Err(Ext2DirError::LayoutNotOpen)
+        ));
+        drop(mapper);
+    }
+
+    #[test]
+    fn test_open_layout_dropped_unnamed() {
+        let src = source_dir();
+        // Joins the waiting thread.
+        let (_region, mapper) = open_region(src.as_path(), 2);
+        drop(mapper);
+    }
+
+    #[test]
+    fn test_open_layout_refused() {
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        let fs_mib = BLOCK_GROUP_SIZE >> 20;
+        let missing = out.as_path().join("nowhere");
+        for (dir, region_mib, message) in [
+            (missing.as_path(), fs_mib, "Cannot read the layout"),
+            (out.as_path(), fs_mib - 2, "does not fit the region"),
+        ] {
+            let (_region, mut mapper) = open_region(src.as_path(), region_mib);
+            mapper.name_layout(dir.to_path_buf()).unwrap();
+            // The panic ends the process outside of tests, which unwind.
+            let panic = mapper.thread.take().unwrap().join().unwrap_err();
+            let panic = panic.downcast_ref::<String>().unwrap();
+            assert!(panic.contains(message), "{panic}");
+        }
+    }
+
+    #[test]
+    fn test_open_layout_needs_lazy_mapping() {
+        let src = source_dir();
+        let config = PmemExt2Config {
+            region_size_mib: Some(2),
+            ..Default::default()
+        };
+        assert!(matches!(
+            map_region(src.as_path(), &config, None).unwrap_err(),
+            Ext2DirError::OpenWithoutFilter
+        ));
+    }
+
+    #[test]
+    fn test_name_layout_not_open() {
+        let src = source_dir();
+        let (out, _) = prebuilt_layout(src.as_path());
+        let lazy = LazyMapping {
+            id: "named".into(),
+            seccomp_filter: Arc::new(vec![]),
+        };
+        let (_region, mapper) =
+            map_region(src.as_path(), &layout_config(&out), Some(lazy)).unwrap();
+        // As in `test_lazy`.
+        let mut mapper = mapper.expect("no userfaultfd, mapped eagerly");
+        assert!(matches!(
+            mapper.name_layout(out.as_path().to_path_buf()),
+            Err(Ext2DirError::LayoutNotOpen)
         ));
     }
 

@@ -1502,6 +1502,10 @@ def test_pmem_rate_limiter_api(uvm, rootfs):
             rate_limiter={"ops": {"size": 1, "refill_time": 100}},
         )
 
+    # PATCH with an ext2 layout should fail: only a snapshot load leaves one open.
+    with pytest.raises(RuntimeError, match="no open layout"):
+        vm.api.pmem.patch(id="pmem0", ext2_layout="/layout")
+
     # PATCH non-existent device should fail.
     with pytest.raises(RuntimeError, match="not found"):
         vm.api.pmem.patch(

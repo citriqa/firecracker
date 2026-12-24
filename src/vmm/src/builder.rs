@@ -1886,6 +1886,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_no_snapshot_with_open_ext2_layout() {
+        use crate::devices::virtio::pmem::device::PmemError;
+        use crate::devices::virtio::pmem::ext2_dir::Ext2DirError;
+        use crate::devices::virtio::pmem::persist::tests::ext2_dir_and_layout;
+        use crate::vmm_config::snapshot::SnapshotType;
+
+        let mut event_manager = EventManager::new().expect("Unable to create EventManager");
+        let (dir, layout) = ext2_dir_and_layout();
+        let layout = layout.as_path().to_str().unwrap().to_string();
+        // As a restore configures it. No API request can.
+        let config = PmemConfig {
+            id: "store".into(),
+            path_on_host: dir.as_path().to_str().unwrap().to_string(),
+            read_only: true,
+            ext2: Some(crate::vmm_config::pmem::PmemExt2Config {
+                region_size_mib: Some(16),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut vmm = default_vmm();
+        let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+        let pmem = Pmem::new(kvm_vm, config, Some(Arc::new(vec![]))).unwrap();
+        attach_pmem_devices(
+            &mut vmm.device_manager,
+            &vmm.vm,
+            &mut default_kernel_cmdline(),
+            vec![pmem],
+            &mut event_manager,
+        )
+        .unwrap();
+        vmm.instance_info.state = VmState::Paused;
+        let err = vmm.can_snapshot(SnapshotType::Full).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ext2 pmem with an open layout(id: store)"),
+            "{err}"
+        );
+
+        assert!(matches!(
+            vmm.name_pmem_ext2_layout("other", layout.clone()),
+            Err(VmmError::FindDeviceError(_))
+        ));
+        vmm.name_pmem_ext2_layout("store", layout.clone()).unwrap();
+        // The configuration has it now, so that a restore finds it.
+        let ext2 = vmm.full_config().pmem_devices[0].ext2.clone().unwrap();
+        assert_eq!(ext2.layout.as_ref(), Some(&layout));
+        vmm.can_snapshot(SnapshotType::Full).unwrap();
+
+        assert!(matches!(
+            vmm.name_pmem_ext2_layout("store", layout),
+            Err(VmmError::Pmem(PmemError::NameExt2Layout(
+                Ext2DirError::LayoutNotOpen
+            )))
+        ));
+    }
+
+    #[test]
     fn test_attach_boot_timer_device() {
         let mut vmm = default_vmm();
         let request_ts = TimestampUs::default();

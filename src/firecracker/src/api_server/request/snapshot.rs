@@ -414,6 +414,11 @@ mod tests {
                     "id": "store",
                     "path_on_host": "/new/store",
                     "ext2_layout": "/new/store-layout"
+                },
+                {
+                    "id": "open",
+                    "path_on_host": "/new/store",
+                    "ext2_layout_open": true
                 }
             ]
         }"#;
@@ -442,11 +447,19 @@ mod tests {
                     id: String::from("pmem0"),
                     path_on_host: String::from("/new/pmem0.img"),
                     ext2_layout: None,
+                    ext2_layout_open: false,
                 },
                 PmemOverride {
                     id: String::from("store"),
                     path_on_host: String::from("/new/store"),
                     ext2_layout: Some(String::from("/new/store-layout")),
+                    ext2_layout_open: false,
+                },
+                PmemOverride {
+                    id: String::from("open"),
+                    path_on_host: String::from("/new/store"),
+                    ext2_layout: None,
+                    ext2_layout_open: true,
                 },
             ],
             clock_realtime: false,

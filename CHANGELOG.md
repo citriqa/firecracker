@@ -20,6 +20,11 @@ and this project adheres to
   snapshot of a guest that had not read the file system can be restored with
   another layout that fits the device. See
   [Ext2 file systems of host directories](docs/pmem.md#ext2-file-systems-of-host-directories).
+- Added the `ext2_layout_open` field of a pmem override on snapshot load, and
+  the `ext2_layout` field of `PATCH /pmem/{id}`: a microVM can be restored
+  before it is known which layout its ext2 `virtio-pmem` device is to present,
+  and the layout named while it runs. See
+  [Naming the layout after the restore](docs/pmem.md#naming-the-layout-after-the-restore).
 - The files of an ext2 `virtio-pmem` device are mapped lazily, by a thread of
   the new optional seccomp thread category `pmem_mapper`, if a userfaultfd can
   serve the region.

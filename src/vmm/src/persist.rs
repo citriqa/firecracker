@@ -40,6 +40,7 @@ use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
+use crate::vmm_config::pmem::PmemExt2Config;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
@@ -617,6 +618,20 @@ fn apply_device_overrides<Tr>(
                 None => return Err(SnapshotStateFromFileError::PmemWithoutExt2Layout),
             }
         }
+        if entry.ext2_layout_open {
+            if entry.ext2_layout.is_some() {
+                return Err(SnapshotStateFromFileError::PmemExt2LayoutGivenAndOpen);
+            }
+            // Without a layout, only the region size of its own gives the size to reserve.
+            match &mut config.ext2 {
+                Some(PmemExt2Config {
+                    layout: layout @ Some(_),
+                    region_size_mib: Some(_),
+                    ..
+                }) => *layout = None,
+                _ => return Err(SnapshotStateFromFileError::PmemExt2LayoutCannotBeOpen),
+            }
+        }
     }
     Ok(())
 }
@@ -651,6 +666,10 @@ pub enum SnapshotStateFromFileError {
     UnknownPmemDevice,
     /// Cannot override the ext2 layout of a pmem device without one.
     PmemWithoutExt2Layout,
+    /// A pmem override cannot both give an ext2 layout and leave it open.
+    PmemExt2LayoutGivenAndOpen,
+    /// Cannot leave the ext2 layout of a pmem device open that has no layout or no region_size_mib.
+    PmemExt2LayoutCannotBeOpen,
 }
 
 fn snapshot_state_from_file(
@@ -960,6 +979,7 @@ mod tests {
                     id: String::from("pmem"),
                     path_on_host: String::from("/pmem_override"),
                     ext2_layout: None,
+                    ext2_layout_open: false,
                 }],
                 ..default_load_snapshot_params()
             };
@@ -992,13 +1012,12 @@ mod tests {
     #[test]
     fn test_apply_pmem_layout_override() {
         fn check<Tr>(devices: &mut DeviceStates<Tr>) {
-            use crate::vmm_config::pmem::PmemExt2Config;
-
             let params = LoadSnapshotParams {
                 pmem_overrides: vec![PmemOverride {
                     id: String::from("pmem"),
                     path_on_host: String::from("/store"),
                     ext2_layout: Some(String::from("/layout_override")),
+                    ext2_layout_open: false,
                 }],
                 ..default_load_snapshot_params()
             };
@@ -1023,9 +1042,77 @@ mod tests {
             assert_eq!(ext2.region_size_mib, Some(64));
         }
 
-        // Only a pmem device: the other devices of `vmm_with_devices` take no part in this, and
-        // its network device needs a tap, which takes CAP_NET_ADMIN.
-        for mut vmm in [default_vmm(), default_vmm_with_pci()] {
+        for mut states in virtio_states_with_pmem() {
+            match &mut states {
+                VirtioDevicesState::Mmio(devices) => check(devices),
+                VirtioDevicesState::Pci(pci) => check(&mut pci.virtio_devices),
+            }
+        }
+    }
+
+    #[test]
+    fn test_apply_pmem_open_layout_override() {
+        fn check<Tr>(devices: &mut DeviceStates<Tr>) {
+            let params = |ext2_layout| LoadSnapshotParams {
+                pmem_overrides: vec![PmemOverride {
+                    id: String::from("pmem"),
+                    path_on_host: String::from("/store"),
+                    ext2_layout,
+                    ext2_layout_open: true,
+                }],
+                ..default_load_snapshot_params()
+            };
+            let with_layout = PmemExt2Config {
+                layout: Some(String::from("/layout")),
+                ..Default::default()
+            };
+            let with_region_size = PmemExt2Config {
+                region_size_mib: Some(64),
+                ..with_layout.clone()
+            };
+            let built_at_start = PmemExt2Config {
+                size_mib: Some(64),
+                ..Default::default()
+            };
+            // Not an ext2 device, one without a layout, one without a region size of its own.
+            for ext2 in [None, Some(built_at_start), Some(with_layout)] {
+                let pmem = device_state_mut(&mut devices.pmem_devices, "pmem").unwrap();
+                pmem.config.ext2 = ext2;
+                assert!(matches!(
+                    apply_device_overrides(devices, &params(None)),
+                    Err(SnapshotStateFromFileError::PmemExt2LayoutCannotBeOpen)
+                ));
+            }
+
+            let pmem = device_state_mut(&mut devices.pmem_devices, "pmem").unwrap();
+            pmem.config.ext2 = Some(with_region_size);
+            assert!(matches!(
+                apply_device_overrides(devices, &params(Some(String::from("/layout_override")))),
+                Err(SnapshotStateFromFileError::PmemExt2LayoutGivenAndOpen)
+            ));
+
+            apply_device_overrides(devices, &params(None)).unwrap();
+            let pmem = device_state_mut(&mut devices.pmem_devices, "pmem").unwrap();
+            assert_eq!(pmem.config.path_on_host, "/store");
+            let ext2 = pmem.config.ext2.as_ref().unwrap();
+            assert!(ext2.layout_is_open());
+            assert_eq!(ext2.region_size_mib, Some(64));
+        }
+
+        for mut states in virtio_states_with_pmem() {
+            match &mut states {
+                VirtioDevicesState::Mmio(devices) => check(devices),
+                VirtioDevicesState::Pci(pci) => check(&mut pci.virtio_devices),
+            }
+        }
+    }
+
+    /// The saved virtio devices of a microVM with a file-backed pmem device "pmem", with the MMIO
+    /// and with the PCI transport.
+    fn virtio_states_with_pmem() -> [VirtioDevicesState; 2] {
+        // Only a pmem device: the other devices of `vmm_with_devices` take no part in its
+        // overrides, and its network device needs a tap, which takes CAP_NET_ADMIN.
+        [default_vmm(), default_vmm_with_pci()].map(|mut vmm| {
             let mut event_manager = EventManager::new().expect("Cannot create EventManager");
             let config = PmemConfig {
                 id: String::from("pmem"),
@@ -1037,12 +1124,8 @@ mod tests {
                 &mut event_manager,
                 vec![config],
             );
-            let mut states = vmm.device_manager.save().virtio_state;
-            match &mut states {
-                VirtioDevicesState::Mmio(devices) => check(devices),
-                VirtioDevicesState::Pci(pci) => check(&mut pci.virtio_devices),
-            }
-        }
+            vmm.device_manager.save().virtio_state
+        })
     }
 
     #[test]
@@ -1075,6 +1158,7 @@ mod tests {
                 id: String::from("root"),
                 path_on_host: String::from("/root_override"),
                 ext2_layout: None,
+                ext2_layout_open: false,
             }];
             assert!(matches!(
                 apply_device_overrides(devices, &params),

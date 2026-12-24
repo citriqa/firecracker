@@ -88,7 +88,7 @@ pub enum VmmAction {
     InsertBlockDevice(BlockDeviceConfig),
     /// Add a virtio-pmem device.
     InsertPmemDevice(PmemConfig),
-    /// Update an existing pmem device's rate limiter.
+    /// Update an existing pmem device's rate limiter, or name its open ext2 layout.
     UpdatePmemDevice(PmemDeviceUpdateConfig),
     /// Add a new network interface config or update one that already exists using the
     /// `NetworkInterfaceConfig` as input. This action can only be called before the microVM has
@@ -1117,11 +1117,19 @@ impl RuntimeApiController {
         Ok(VmmData::Empty)
     }
 
-    /// Updates the rate limiter for a pmem device.
+    /// Updates the rate limiter for a pmem device, and names its open ext2 layout.
     fn update_pmem_device(
         &mut self,
         new_cfg: PmemDeviceUpdateConfig,
     ) -> Result<VmmData, VmmActionError> {
+        // Before the rate limiter: a layout that cannot be named then leaves the device as it was.
+        if let Some(layout) = new_cfg.ext2_layout {
+            self.vmm
+                .lock()
+                .expect("Poisoned lock")
+                .name_pmem_ext2_layout(&new_cfg.id, layout)
+                .map_err(PmemConfigError::DeviceUpdate)?;
+        }
         if new_cfg.rate_limiter.is_some() {
             self.vmm
                 .lock()

@@ -195,8 +195,11 @@ specification:
 |                           | layout                   |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 | `PmemOverride`            | id                       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 |                           | path_on_host             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+|                           | ext2_layout              |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+|                           | ext2_layout_open         |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 | `PartialPmem`             | id                       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 |                           | rate_limiter             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
+|                           | ext2_layout              |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 | `SerialDevice`            | serial_out_path          |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | rate_limiter             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 | `MemoryHotplugConfig`     | total_size_mib           |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |   **R**    |       O        |

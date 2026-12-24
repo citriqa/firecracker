@@ -4,7 +4,7 @@
 use std::fs::OpenOptions;
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kvm_bindings::{KVM_MEM_READONLY, kvm_userspace_memory_region};
@@ -48,6 +48,8 @@ pub enum PmemError {
     BackingFileZeroSize,
     /// Error creating the ext2 file system: {0}
     Ext2(#[from] Ext2DirError),
+    /// Cannot name the ext2 layout: {0}
+    NameExt2Layout(Ext2DirError),
     /// Restored pmem size {0} does not match backing file mapping size {1}
     RestoredSizeMismatch(u64, u64),
     /// Error with EventFd: {0}
@@ -314,7 +316,8 @@ pub struct PmemReserved {
 
 impl PmemReserved {
     /// Maps the files of an ext2 device: with the seccomp filter of the thread that maps them
-    /// lazily, if a userfaultfd can serve the region; otherwise all at once.
+    /// lazily, if a userfaultfd can serve the region; otherwise all at once. If the device's
+    /// layout is open, there are no files to map yet, and both are needed.
     pub fn map_files(self) -> Result<Pmem, PmemError> {
         let Self {
             mut pmem,
@@ -330,6 +333,8 @@ impl PmemReserved {
                 id: id.clone(),
                 seccomp_filter,
             }),
+            // `Ext2Files::map` refuses it.
+            None if files.layout_is_open() => None,
             None => {
                 warn!(
                     "pmem {id}: no seccomp filter for the pmem_mapper thread; mapping every file \
@@ -615,6 +620,22 @@ impl Pmem {
     /// Updates the parameters for the rate limiter.
     pub fn update_rate_limiter(&mut self, bytes: BucketUpdate, ops: BucketUpdate) {
         self.rate_limiter.update_buckets(bytes, ops);
+    }
+
+    /// Names the layout, the directory `layout`, of an ext2 device restored with an open one
+    /// (`PmemOverride::ext2_layout_open`). It is handed to the device's mapping thread, for which
+    /// this does not wait (`Ext2Mapper::name_layout`).
+    pub fn name_ext2_layout(&mut self, layout: String) -> Result<(), PmemError> {
+        self.mmap
+            .ext2_mapper
+            .as_mut()
+            .ok_or(Ext2DirError::LayoutNotOpen)
+            .and_then(|mapper| mapper.name_layout(PathBuf::from(&layout)))
+            .map_err(PmemError::NameExt2Layout)?;
+        let ext2 = self.config.ext2.as_mut();
+        ext2.expect("a device with a mapping thread is an ext2 device")
+            .layout = Some(layout);
+        Ok(())
     }
 
     pub fn process_queue(&mut self) {

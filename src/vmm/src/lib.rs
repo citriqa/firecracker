@@ -147,7 +147,7 @@ use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceT
 use crate::devices::virtio::mem::device::VirtioMem;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemStatus};
 use crate::devices::virtio::net::Net;
-use crate::devices::virtio::pmem::device::Pmem;
+use crate::devices::virtio::pmem::device::{Pmem, PmemError};
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 use crate::logger::{METRICS, MetricsError, log_dev_preview_warning};
@@ -284,6 +284,8 @@ pub enum VmmError {
     Block(#[from] BlockError),
     /// Balloon: {0}
     Balloon(#[from] BalloonError),
+    /// Pmem: {0}
+    Pmem(#[from] PmemError),
     /// Operation not supported on this VM type
     NotSupported,
     /// Failed to create memory hotplug device: {0}
@@ -488,12 +490,19 @@ impl Vmm {
                 }
                 // A restore would build the file system again, with another UUID and with the
                 // times and listing order the host has then: its metadata could differ from what
-                // the guest has cached. A prebuilt layout gives the same region every time.
+                // the guest has cached. A prebuilt layout gives the same region every time. While
+                // it is open, there is no layout yet to record for the restore.
                 if let VirtioDeviceType::Pmem = device_type
                     && let Some(p) = device.as_any().downcast_ref::<Pmem>()
-                    && p.config.ext2.as_ref().is_some_and(|e| e.layout.is_none())
+                    && let Some(ext2) = &p.config.ext2
+                    && ext2.layout.is_none()
                 {
-                    tuples.push(("ext2 pmem built at start", p.config.id.clone()));
+                    let kind = if ext2.layout_is_open() {
+                        "ext2 pmem with an open layout"
+                    } else {
+                        "ext2 pmem built at start"
+                    };
+                    tuples.push((kind, p.config.id.clone()));
                 }
             });
         if let Some(pci_devices) = self.device_manager.pci_devices() {
@@ -703,6 +712,14 @@ impl Vmm {
             .with_virtio_device(pmem_id, |pmem: &mut Pmem| {
                 pmem.update_rate_limiter(rl_bytes, rl_ops)
             })?;
+        Ok(())
+    }
+
+    /// Names the open ext2 layout of the pmem device with `pmem_id` id
+    /// (`Pmem::name_ext2_layout`).
+    pub fn name_pmem_ext2_layout(&mut self, pmem_id: &str, layout: String) -> Result<(), VmmError> {
+        self.device_manager
+            .with_virtio_device(pmem_id, |pmem: &mut Pmem| pmem.name_ext2_layout(layout))??;
         Ok(())
     }
 

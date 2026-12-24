@@ -84,7 +84,9 @@ The `blk_worker` category is optional and is needed only when a block device
 uses a dedicated worker thread. The `pmem_mapper` category is optional too: it
 is the filter of the thread that maps the files of an
 [ext2 pmem device](pmem.md#ext2-file-systems-of-host-directories) lazily;
-without it, such a device maps all of its files before the microVM runs.
+without it, such a device maps all of its files before the microVM runs, and a
+snapshot cannot be loaded with the device's layout
+[left open](pmem.md#naming-the-layout-after-the-restore).
 
 ```
 {
