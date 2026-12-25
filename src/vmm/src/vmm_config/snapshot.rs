@@ -181,6 +181,10 @@ pub struct LoadSnapshotParams {
     /// [x86_64 only] How many of the saved vCPUs to restore, from the first on, `None` for all. The
     /// guest must never have started the others.
     pub vcpu_count: Option<u16>,
+    /// [x86_64 only] Leaves the number of vCPUs open, to be named while the microVM runs
+    /// (`Vmm::name_vcpu_count`). Until then, those the guest has not started before the snapshot
+    /// are held back: it cannot start them. Excludes `vcpu_count`.
+    pub vcpu_count_open: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
     pub huge_pages: SnapshotLoadHugePageConfig,
 }
@@ -230,6 +234,9 @@ pub struct LoadSnapshotConfig {
     /// [x86_64 only] How many of the saved vCPUs to restore, from the first on; all if omitted.
     #[serde(default)]
     pub vcpu_count: Option<u16>,
+    /// [x86_64 only] Leaves the number of vCPUs open, see `LoadSnapshotParams::vcpu_count_open`.
+    #[serde(default)]
+    pub vcpu_count_open: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
     #[serde(default)]
     pub huge_pages: SnapshotLoadHugePageConfig,

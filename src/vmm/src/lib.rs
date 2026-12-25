@@ -175,7 +175,7 @@ use crate::vstate::memory::{GuestMemoryMmap, GuestMemoryRegion};
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::vcpu::VcpuState;
 pub use crate::vstate::vcpu::{Vcpu, VcpuConfig, VcpuEvent, VcpuHandle, VcpuResponse};
-pub use crate::vstate::vm::{StartVcpusError, Vm};
+pub use crate::vstate::vm::{NameVcpuCountError, StartVcpusError, Vm};
 
 /// Shorthand type for the EventManager flavour used by Firecracker.
 pub type EventManager = BaseEventManager<Arc<Mutex<dyn MutEventSubscriber>>>;
@@ -524,6 +524,12 @@ impl Vmm {
             )));
         }
 
+        if self.vcpu_count_is_open() {
+            return Err(MicrovmStateError::NotAllowed(
+                "the number of vCPUs is still open".into(),
+            ));
+        }
+
         if self.instance_info.state != VmState::Paused {
             return Err(MicrovmStateError::NotAllowed(
                 "snapshot requires a paused microVM".into(),
@@ -712,6 +718,28 @@ impl Vmm {
             .with_virtio_device(pmem_id, |pmem: &mut Pmem| {
                 pmem.update_rate_limiter(rl_bytes, rl_ops)
             })?;
+        Ok(())
+    }
+
+    /// Whether the number of vCPUs is open: still to be named (`name_vcpu_count`).
+    pub fn vcpu_count_is_open(&self) -> bool {
+        self.vm
+            .as_kvm()
+            .is_some_and(|kvm_vm| kvm_vm.held_vcpus().is_some())
+    }
+
+    /// Names the number of vCPUs, which the snapshot load left open
+    /// (`LoadSnapshotParams::vcpu_count_open`). The microVM is then as if restored with that many:
+    /// the others never run, and their threads end soon after.
+    pub fn name_vcpu_count(&mut self, count: u16) -> Result<(), NameVcpuCountError> {
+        let kvm_vm = self.vm.as_kvm().ok_or(NameVcpuCountError::NotOpen)?;
+        // As `MachineConfig::update` requires.
+        if self.machine_config.smt && count > 1 && count % 2 == 1 {
+            return Err(NameVcpuCountError::OddWithSmt);
+        }
+        let running = self.instance_info.state == VmState::Running;
+        kvm_vm.name_vcpu_count(usize::from(count), running)?;
+        self.machine_config.vcpu_count = count;
         Ok(())
     }
 

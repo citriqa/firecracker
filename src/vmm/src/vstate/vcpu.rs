@@ -673,17 +673,29 @@ impl VcpuHandle {
             _ => Err(VmmError::VcpuMessage),
         }
     }
+
+    /// Has the thread of a paused vCPU end, without waiting for it: it frees its stack itself.
+    pub fn finish_paused(mut self) {
+        // Detached first, as musl's `pthread_detach` waits for the end of a thread already ending.
+        self.vcpu_thread = None;
+        // Without the kick of `send_event`: a paused vCPU's thread waits for events. An error would
+        // mean that it has ended already.
+        let _ = self.event_sender.send(VcpuEvent::Finish);
+    }
 }
 
 // Wait for the Vcpu thread to finish execution
 impl Drop for VcpuHandle {
     fn drop(&mut self) {
+        // `None` only in `finish_paused`.
+        let Some(thread) = self.vcpu_thread.take() else {
+            return;
+        };
         // The vCPU thread owns the response sender, so the channel disconnects
         // once it exits. Wait for that disconnect (draining any stale responses)
         // with a timeout rather than joining unconditionally, so a thread that
         // never finished (e.g. a missed Finish event) fails fast instead of
         // hanging teardown forever.
-        let thread = self.vcpu_thread.take().unwrap();
         loop {
             match self.response_receiver.recv_timeout(VCPU_JOIN_TIMEOUT) {
                 // Sender dropped: the thread has exited.

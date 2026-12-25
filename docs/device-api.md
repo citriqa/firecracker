@@ -124,6 +124,7 @@ specification:
 |                           | pmem_overrides           |    O     |       O        |      O       |        O         |     O      |      O       |     O      |    **R**    |     O      |       O        |
 |                           | mem_prefault             |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | vcpu_count               |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
+|                           | vcpu_count_open          |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 | `Logger`                  | level                    |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | log_path                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 |                           | show_level               |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |

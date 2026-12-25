@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::builder::{StartMicrovmError, build_and_boot_microvm};
 use super::persist::{create_snapshot, restore_from_snapshot};
 use super::resources::{ResourcesError, VmResources};
-use super::{Vmm, VmmError};
+use super::{NameVcpuCountError, Vmm, VmmError};
 use crate::EventManager;
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
 use crate::device_manager::pci_mngr::PciManagerError;
@@ -201,6 +201,8 @@ pub enum VmmActionError {
     Logger(#[from] crate::logger::LoggerUpdateError),
     /// Machine config error: {0}
     MachineConfig(#[from] MachineConfigError),
+    /// Cannot name the number of vCPUs: {0}
+    NameVcpuCount(#[from] NameVcpuCountError),
     /// Metrics error: {0}
     Metrics(#[from] MetricsConfigError),
     #[from(ignore)]
@@ -975,8 +977,28 @@ impl RuntimeApiController {
             | SetMmdsConfiguration(_)
             | SetEntropyDevice(_)
             | SetMemoryHotplugDevice(_)
-            | StartMicroVm
-            | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+            | StartMicroVm => Err(VmmActionError::OperationNotSupportedPostBoot),
+            UpdateMachineConfiguration(update) => self.name_vcpu_count(&update),
+        }
+    }
+
+    /// Names the number of vCPUs, if the snapshot load has left it open. Nothing else of the
+    /// machine configuration can be updated post-boot.
+    fn name_vcpu_count(&self, update: &MachineConfigUpdate) -> Result<VmmData, VmmActionError> {
+        let mut vmm = self.vmm.lock().expect("Poisoned lock");
+        match update.vcpu_count {
+            Some(count)
+                if vmm.vcpu_count_is_open()
+                    && *update
+                        == (MachineConfigUpdate {
+                            vcpu_count: Some(count),
+                            ..Default::default()
+                        }) =>
+            {
+                vmm.name_vcpu_count(count)?;
+                Ok(VmmData::Empty)
+            }
+            _ => Err(VmmActionError::OperationNotSupportedPostBoot),
         }
     }
 
@@ -1516,6 +1538,7 @@ mod tests {
                 clock_realtime: false,
                 mem_prefault: None,
                 vcpu_count: None,
+                vcpu_count_open: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             },
         )));

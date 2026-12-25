@@ -500,6 +500,27 @@ load fails if the snapshot has fewer vCPUs than that, if the guest has ever
 started one of those left out, or if the snapshot's machine has SMT enabled and
 the number is odd and above 1.
 
+A microVM can also be restored before it is known how many vCPUs it is to have.
+With `"vcpu_count_open": true` instead of `vcpu_count`, all vCPUs are restored,
+but those the guest had not started when the snapshot was taken are held back:
+their threads do not run, whatever the guest does. The number is then named while
+the microVM runs (or is paused), once:
+
+```bash
+curl --unix-socket /tmp/firecracker.socket -i \
+    -X PATCH 'http://localhost/machine-config' \
+    -H 'Content-Type: application/json' \
+    -d '{ "vcpu_count": 4 }'
+```
+
+The first `vcpu_count` vCPUs run once the request has returned, and the others
+never do: the microVM is as if restored with that `vcpu_count`, to which the same
+conditions apply. The threads of the others end soon after (KVM keeps the vCPUs
+themselves until the microVM ends). Bring the vCPUs online in the guest only
+after the request has returned; Linux gives up on one that is held back after 10
+seconds. While the number is open, the microVM cannot be snapshotted, and
+`GET /machine-config` reports the snapshot's number.
+
 When relying on the OS to handle page faults, the command below is also
 accepted. Note that `mem_file_path` field is currently under the deprecation
 policy. `mem_file_path` and `mem_backend` are mutually exclusive, therefore

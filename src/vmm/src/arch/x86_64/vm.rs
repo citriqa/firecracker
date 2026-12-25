@@ -276,8 +276,11 @@ impl KvmVm {
             return Ok(());
         };
         let mut handles = self.vcpus_handles();
+        // Those held back as well: this is not repeated when they are released.
+        let mut held = self.held_vcpus();
         let mut states = handles
             .iter_mut()
+            .chain(held.iter_mut().flatten())
             .zip(&clocks.tsc)
             .filter_map(|(handle, state)| Some((handle, (*state)?)));
         let offset = match states.next() {

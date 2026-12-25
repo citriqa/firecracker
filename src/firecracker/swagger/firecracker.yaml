@@ -659,10 +659,13 @@ paths:
             $ref: "#/definitions/Error"
 
     patch:
-      summary: Partially updates the Machine Configuration of the VM. Pre-boot only.
+      summary: Partially updates the Machine Configuration of the VM. Pre-boot only, except to name an open number of vCPUs.
       description:
         Partially updates the Virtual Machine Configuration with the specified input.
         If any of the parameters has an incorrect value, the whole update fails.
+        Post-boot, only `vcpu_count` is allowed, and only once, in a microVM restored
+        with `vcpu_count_open`. The microVM then has that many vCPUs, which cannot be
+        fewer than its guest had started when the snapshot was taken.
       operationId: patchMachineConfiguration
       parameters:
         - name: body
@@ -2366,6 +2369,14 @@ definitions:
           restored microVM. The load fails if the guest has ever started one of
           them, if the snapshot has fewer vCPUs, or if its machine has SMT
           enabled and the number is odd and above 1."
+      vcpu_count_open:
+        type: boolean
+        default: false
+        description:
+          "[x86_64 only] Leaves the number of vCPUs open, to be named while the
+          microVM runs (vcpu_count of a PATCH to /machine-config). Until then,
+          the guest cannot start the vCPUs it had not started when the snapshot
+          was taken. Not allowed with vcpu_count."
       huge_pages:
         type: string
         enum:

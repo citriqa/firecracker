@@ -55,6 +55,8 @@ use vmm::vstate::memory::{
     Bytes, GuestAddress, GuestMemoryExtension, GuestMemoryRegion, MemfdBacking,
 };
 use vmm::vstate::prefault::PrefaultError;
+#[cfg(target_arch = "x86_64")]
+use vmm::vstate::vm::NameVcpuCountError;
 use vmm::{DumpCpuConfigError, EventManager, FcExitCode, Vmm};
 use vmm_sys_util::tempdir::TempDir;
 use vmm_sys_util::tempfile::TempFile;
@@ -398,6 +400,7 @@ fn verify_load_snapshot(
             clock_realtime: false,
             mem_prefault: None,
             vcpu_count: None,
+            vcpu_count_open: false,
             huge_pages,
         }))
         .unwrap();
@@ -553,6 +556,7 @@ fn load_paused_microvm(
             clock_realtime: false,
             mem_prefault: None,
             vcpu_count: None,
+            vcpu_count_open: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }))
         .unwrap();
@@ -732,6 +736,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             clock_realtime: false,
             mem_prefault: None,
             vcpu_count: None,
+            vcpu_count_open: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         }))
         .unwrap_err();
@@ -746,13 +751,14 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
     ));
 }
 
-/// Loads a snapshot of two vCPUs, the second of which has the given `mp_state`, with `vcpu_count`.
-/// Returns how many vCPUs a snapshot of the restored microVM has.
+/// Loads a snapshot of two vCPUs, the second of which has the given `mp_state`, with `vcpu_count`
+/// and `vcpu_count_open`.
 #[cfg(target_arch = "x86_64")]
-fn restore_some_vcpus(
+fn load_two_vcpus(
     second_mp_state: u32,
     vcpu_count: Option<u16>,
-) -> Result<usize, RestoreFromSnapshotError> {
+    vcpu_count_open: bool,
+) -> Result<(Arc<Mutex<Vmm>>, EventManager), RestoreFromSnapshotError> {
     let (vmm, mut event_manager) = default_vmm(Some(NOISY_KERNEL_IMAGE));
     RuntimeApiController::new(vmm.clone())
         .handle_request(VmmAction::Pause, &mut event_manager)
@@ -793,6 +799,7 @@ fn restore_some_vcpus(
             clock_realtime: false,
             mem_prefault: None,
             vcpu_count,
+            vcpu_count_open,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }));
     match result {
@@ -803,11 +810,136 @@ fn restore_some_vcpus(
         Err(err) => panic!("{err}"),
     }
     let vmm = preboot_controller.built_vmm.take().unwrap();
-    let configured = usize::from(vm_resources.machine_config.vcpu_count);
-    let (microvm_state, _) = snapshot_paused_microvm(&vmm, &mut event_manager);
+    Ok((vmm, event_manager))
+}
+
+/// Ends the paused microVM. Returns how many vCPUs its configuration and a snapshot of it have.
+#[cfg(target_arch = "x86_64")]
+fn end_and_count_vcpus(vmm: &Arc<Mutex<Vmm>>, event_manager: &mut EventManager) -> usize {
+    let configured = usize::from(vmm.lock().unwrap().machine_config.vcpu_count);
+    let (microvm_state, _) = snapshot_paused_microvm(vmm, event_manager);
     vmm.lock().unwrap().stop(FcExitCode::Ok);
     assert_eq!(microvm_state.vcpu_states.len(), configured);
-    Ok(configured)
+    configured
+}
+
+/// Loads a snapshot as `load_two_vcpus`. Returns how many vCPUs the restored microVM has.
+#[cfg(target_arch = "x86_64")]
+fn restore_some_vcpus(
+    second_mp_state: u32,
+    vcpu_count: Option<u16>,
+) -> Result<usize, RestoreFromSnapshotError> {
+    let (vmm, mut event_manager) = load_two_vcpus(second_mp_state, vcpu_count, false)?;
+    Ok(end_and_count_vcpus(&vmm, &mut event_manager))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_load_snapshot_with_open_vcpu_count() {
+    let name = |vcpu_count| {
+        VmmAction::UpdateMachineConfiguration(MachineConfigUpdate {
+            vcpu_count: Some(vcpu_count),
+            ..Default::default()
+        })
+    };
+    let running_vcpus = |vmm: &Arc<Mutex<Vmm>>| {
+        vmm.lock()
+            .unwrap()
+            .vm
+            .as_kvm()
+            .unwrap()
+            .vcpus_handles()
+            .len()
+    };
+
+    for (vcpu_count, name_while_running) in [(1, true), (2, true), (1, false), (2, false)] {
+        let (vmm, mut event_manager) =
+            load_two_vcpus(KVM_MP_STATE_UNINITIALIZED, None, true).unwrap();
+        let mut controller = RuntimeApiController::new(vmm.clone());
+        let mut request = |action| controller.handle_request(action, &mut event_manager);
+
+        // The second one is held back, also after a pause.
+        assert_eq!(running_vcpus(&vmm), 1);
+        if name_while_running {
+            request(VmmAction::Resume).unwrap();
+            request(VmmAction::Pause).unwrap();
+            request(VmmAction::Resume).unwrap();
+            assert_eq!(running_vcpus(&vmm), 1);
+        }
+
+        for refused in [0, 3] {
+            assert!(matches!(
+                request(name(refused)),
+                Err(VmmActionError::NameVcpuCount(
+                    NameVcpuCountError::OutOfRange {
+                        started: 1,
+                        restored: 2,
+                        ..
+                    }
+                ))
+            ));
+        }
+        // Nothing else of the configuration.
+        let more = MachineConfigUpdate {
+            vcpu_count: Some(1),
+            smt: Some(false),
+            ..Default::default()
+        };
+        assert!(matches!(
+            request(VmmAction::UpdateMachineConfiguration(more)),
+            Err(VmmActionError::OperationNotSupportedPostBoot)
+        ));
+
+        request(name(vcpu_count)).unwrap();
+        assert_eq!(running_vcpus(&vmm), usize::from(vcpu_count));
+        // Named once and for all.
+        assert!(matches!(
+            request(name(2)),
+            Err(VmmActionError::OperationNotSupportedPostBoot)
+        ));
+        if name_while_running {
+            request(VmmAction::Pause).unwrap();
+        } else {
+            // Restores the clocks of those that are left.
+            request(VmmAction::Resume).unwrap();
+            request(VmmAction::Pause).unwrap();
+        }
+        assert_eq!(
+            end_and_count_vcpus(&vmm, &mut event_manager),
+            usize::from(vcpu_count)
+        );
+    }
+
+    // No snapshot while it is open, and its end ends the vCPU held back.
+    let (vmm, _event_manager) = load_two_vcpus(KVM_MP_STATE_UNINITIALIZED, None, true).unwrap();
+    let err = vmm.lock().unwrap().can_snapshot(SnapshotType::Full);
+    assert!(
+        matches!(&err, Err(MicrovmStateError::NotAllowed(why)) if why.contains("still open")),
+        "{err:?}"
+    );
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
+
+    // One the guest has started is not held back, nor can it be left out.
+    let (vmm, mut event_manager) = load_two_vcpus(KVM_MP_STATE_HALTED, None, true).unwrap();
+    assert_eq!(running_vcpus(&vmm), 2);
+    let mut controller = RuntimeApiController::new(vmm.clone());
+    assert!(matches!(
+        controller.handle_request(name(1), &mut event_manager),
+        Err(VmmActionError::NameVcpuCount(
+            NameVcpuCountError::OutOfRange { started: 2, .. }
+        ))
+    ));
+    controller
+        .handle_request(name(2), &mut event_manager)
+        .unwrap();
+    assert_eq!(end_and_count_vcpus(&vmm, &mut event_manager), 2);
+
+    assert!(matches!(
+        load_two_vcpus(KVM_MP_STATE_UNINITIALIZED, Some(1), true),
+        Err(RestoreFromSnapshotError::VcpuCount(
+            RestoreVcpuCountError::GivenAndOpen
+        ))
+    ));
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -883,6 +1015,7 @@ fn load_with_prefault(
             clock_realtime: false,
             mem_prefault: Some(mem_prefault),
             vcpu_count: None,
+            vcpu_count_open: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         },
     ));
@@ -1103,6 +1236,7 @@ fn test_load_snapshot_with_open_ext2_layout() {
                 clock_realtime: false,
                 mem_prefault: None,
                 vcpu_count: None,
+                vcpu_count_open: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             }))
             .map(|_| controller.built_vmm.take().unwrap())
@@ -1220,6 +1354,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         clock_realtime: false,
         mem_prefault: None,
         vcpu_count: None,
+        vcpu_count_open: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
     });
     let err = preboot_api_controller.handle_preboot_request(req);

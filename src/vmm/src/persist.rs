@@ -415,6 +415,8 @@ pub enum RestoreVcpuCountError {
     },
     /// The guest has started vCPU {0}.
     Started(usize),
+    /// `vcpu_count` and `vcpu_count_open` exclude each other.
+    GivenAndOpen,
 }
 
 /// Drops the states of all vCPUs but the first `count`, which then do not exist in the restored
@@ -431,15 +433,35 @@ fn keep_first_vcpus(
             saved: vcpu_states.len(),
         });
     }
-    // KVM leaves this state at the vCPU's first INIT, and nothing but userspace brings it back.
-    let started = vcpu_states[kept..]
-        .iter()
-        .position(|state| state.mp_state.mp_state != KVM_MP_STATE_UNINITIALIZED);
+    let started = vcpu_states[kept..].iter().position(has_started);
     if let Some(started) = started {
         return Err(RestoreVcpuCountError::Started(kept + started));
     }
     vcpu_states.truncate(kept);
     Ok(())
+}
+
+/// Whether the guest has ever started the vCPU. One it has not is `KVM_MP_STATE_UNINITIALIZED`: KVM
+/// ends that state at the vCPU's first INIT, and nothing but userspace brings it back.
+#[cfg(target_arch = "x86_64")]
+fn has_started(state: &VcpuState) -> bool {
+    state.mp_state.mp_state != KVM_MP_STATE_UNINITIALIZED
+}
+
+/// The first of the vCPUs to hold back while their number is open: from there on, the guest has
+/// started none. Never the boot vCPU, which nothing starts.
+#[cfg(target_arch = "x86_64")]
+fn first_held_vcpu(vcpu_states: &[VcpuState]) -> Result<usize, RestoreVcpuCountError> {
+    Ok(vcpu_states
+        .iter()
+        .rposition(has_started)
+        .map_or(1, |last| last + 1))
+}
+
+/// Not supported, as [`keep_first_vcpus`]: naming the number ends the others.
+#[cfg(target_arch = "aarch64")]
+fn first_held_vcpu(_: &[VcpuState]) -> Result<usize, RestoreVcpuCountError> {
+    Err(RestoreVcpuCountError::UnsupportedArch)
 }
 
 /// Not supported: the GIC's addresses follow from the number of vCPUs, so with fewer it would not be
@@ -470,8 +492,15 @@ pub fn restore_from_snapshot(
     }
 
     if let Some(count) = params.vcpu_count {
+        if params.vcpu_count_open {
+            return Err(RestoreVcpuCountError::GivenAndOpen.into());
+        }
         keep_first_vcpus(&mut microvm_state.vcpu_states, count)?;
     }
+    let first_held = params
+        .vcpu_count_open
+        .then(|| first_held_vcpu(&microvm_state.vcpu_states))
+        .transpose()?;
 
     let track_dirty_pages = params.track_dirty_pages;
 
@@ -560,7 +589,7 @@ pub fn restore_from_snapshot(
         )
         .map_err(RestoreFromSnapshotGuestMemoryError::SharedMemfd)?,
     };
-    builder::build_microvm_from_snapshot(
+    let vmm = builder::build_microvm_from_snapshot(
         instance_info,
         event_manager,
         microvm_state,
@@ -572,7 +601,14 @@ pub fn restore_from_snapshot(
         params.clock_realtime,
         params.resume_vm,
     )
-    .map_err(RestoreFromSnapshotError::Build)
+    .map_err(RestoreFromSnapshotError::Build)?;
+    // The microVM is still paused: no vCPU has run.
+    if let Some(first) = first_held {
+        let vmm = vmm.lock().expect("Poisoned lock");
+        let kvm_vm = vmm.vm.as_kvm().expect("a restored microVM runs on KVM");
+        kvm_vm.hold_vcpus(first);
+    }
+    Ok(vmm)
 }
 
 /// Points the saved state of each device named in `params` at its new host resource, so that the
@@ -956,6 +992,7 @@ mod tests {
             clock_realtime: false,
             mem_prefault: None,
             vcpu_count: None,
+            vcpu_count_open: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }
     }

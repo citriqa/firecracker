@@ -39,6 +39,10 @@ and this project adheres to
   many of the snapshot's vCPUs to restore, if the guest has not started the
   others. See
   [Loading snapshots](docs/snapshotting/snapshot-support.md#loading-snapshots).
+- Added the `vcpu_count_open` field to the `PUT /snapshot/load` API on x86_64: a
+  microVM can be restored before it is known how many vCPUs it is to have. The
+  vCPUs its guest has not started are held back until `PATCH /machine-config`
+  names the number.
 
 ### Changed
 

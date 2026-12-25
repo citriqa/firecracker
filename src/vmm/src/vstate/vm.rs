@@ -95,12 +95,35 @@ pub struct VmCommon {
     pub uffd: Option<Uffd>,
     /// Handles to vCPU threads.
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
+    /// While the number of vCPUs is open (`KvmVm::hold_vcpus`): the handles of those held back,
+    /// which follow the ones in `vcpus_handles`. Their threads have never run the guest.
+    held_vcpus: Mutex<Option<Vec<VcpuHandle>>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
     fail_set_user_memory_region_in: AtomicU32,
+}
+
+/// Errors of naming the open number of vCPUs (`Vmm::name_vcpu_count`).
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum NameVcpuCountError {
+    /// The number of vCPUs is not open: the snapshot was not loaded so, or it is named already
+    NotOpen,
+    /// {count} vCPUs requested, but the guest has started {started} and the snapshot has {restored}
+    OutOfRange {
+        /// The number of vCPUs the request names.
+        count: usize,
+        /// The number of vCPUs that are not held back.
+        started: usize,
+        /// The number of vCPUs restored.
+        restored: usize,
+    },
+    /// The number of vCPUs must be 1 or even, as SMT is enabled
+    OddWithSmt,
+    /// Cannot start the vCPUs: {0}
+    Resume(Box<crate::VmmError>),
 }
 
 /// Errors associated with the wrappers over KVM ioctls.
@@ -223,6 +246,7 @@ impl KvmVm {
             kvm,
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
+            held_vcpus: Mutex::new(None),
             vcpus_exit_evt,
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
@@ -347,9 +371,13 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Sends a resume event to all vCPUs and waits for acknowledgement.
+    /// Sends a resume event to all vCPUs and waits for acknowledgement. Not to those held back
+    /// (`hold_vcpus`).
     pub fn resume_vcpus(&self) -> Result<(), crate::VmmError> {
-        let mut handles = self.vcpus_handles();
+        Self::resume(&mut self.vcpus_handles())
+    }
+
+    fn resume(handles: &mut [VcpuHandle]) -> Result<(), crate::VmmError> {
         handles
             .iter_mut()
             .try_for_each(|handle| handle.send_event(crate::VcpuEvent::Resume))
@@ -367,6 +395,50 @@ impl KvmVm {
             return Err(crate::VmmError::VcpuMessage);
         }
         Ok(())
+    }
+
+    /// The vCPUs held back, `None` if the number of vCPUs is not open.
+    pub(crate) fn held_vcpus(&self) -> MutexGuard<'_, Option<Vec<VcpuHandle>>> {
+        self.common.held_vcpus.lock().expect("Poisoned lock")
+    }
+
+    /// Leaves the number of vCPUs open: holds back those from `first` on, which must not have run
+    /// yet, until `name_vcpu_count`. Whatever the guest does, they do not run meanwhile.
+    pub(crate) fn hold_vcpus(&self, first: usize) {
+        let held = self.vcpus_handles().split_off(first);
+        *self.held_vcpus() = Some(held);
+    }
+
+    /// Names the open number of vCPUs: of those held back, the ones below `count` join the others,
+    /// and run once this returns if `running`; the rest never run. Their threads are told to end,
+    /// which this does not wait for, as whoever starts the released ones waits for this.
+    pub(crate) fn name_vcpu_count(
+        &self,
+        count: usize,
+        running: bool,
+    ) -> Result<(), NameVcpuCountError> {
+        let mut handles = self.vcpus_handles();
+        let mut held_vcpus = self.held_vcpus();
+        let held = held_vcpus.as_ref().ok_or(NameVcpuCountError::NotOpen)?;
+        let (started, restored) = (handles.len(), handles.len() + held.len());
+        if !(started..=restored).contains(&count) {
+            return Err(NameVcpuCountError::OutOfRange {
+                count,
+                started,
+                restored,
+            });
+        }
+        let mut released = held_vcpus.take().expect("checked above");
+        let excess = released.split_off(count - started);
+        handles.append(&mut released);
+        let resumed = if running {
+            Self::resume(&mut handles[started..])
+        } else {
+            Ok(())
+        };
+        // Also after a failure: no one else has their handles.
+        excess.into_iter().for_each(VcpuHandle::finish_paused);
+        resumed.map_err(|err| NameVcpuCountError::Resume(Box::new(err)))
     }
 
     /// Saves vCPU states by requesting each vCPU thread to serialize its state.
@@ -445,6 +517,7 @@ impl KvmVm {
     /// Sends finish events to all vCPU threads and joins them.
     pub fn shutdown_vcpus(&self) {
         let mut handles = self.vcpus_handles();
+        handles.extend(self.held_vcpus().take().unwrap_or_default());
         for (idx, handle) in handles.iter_mut().enumerate() {
             if let Err(err) = handle.send_event(crate::VcpuEvent::Finish) {
                 crate::logger::error!("Failed to send VcpuEvent::Finish to vCPU {}: {}", idx, err);
